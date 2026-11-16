@@ -25,7 +25,7 @@ public class SwitchEliminator extends BodyTransformer {
 	}
 
 	private PatchingChain<Unit> expandSwitchStmt(final Value base, final Unit defaultTarget,
-			final Iterator<Map.Entry<IntConstant, Unit>> valueToTargetIterator) {
+	                                             final Iterator<Map.Entry<IntConstant, Unit>> valueToTargetIterator) {
 
 		final var units = new UnitPatchingChain(new HashChain<>());
 
@@ -66,7 +66,7 @@ public class SwitchEliminator extends BodyTransformer {
 							.rangeClosed(tableSwitchStmt.getLowIndex(), tableSwitchStmt.getHighIndex())
 							.mapToObj((index) -> new AbstractMap.SimpleEntry<>(
 									IntConstant.v(index),
-									tableSwitchStmt.getTarget(index - 1)));
+									tableSwitchStmt.getTarget(index - tableSwitchStmt.getLowIndex())));
 				} else {
 					throw new TransformationException("Unrecognized switch statement.", unit);
 				}
