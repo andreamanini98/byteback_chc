@@ -1,0 +1,67 @@
+IMPLEMENTATION_DETAILS.txt
+==========================
+Log of the changes made to the repository for the CHC backend, in chronological order.
+Each entry lists the files touched, what changed, why, and how it was verified.
+
+
+CHANGE 1 - CLI options to enable/disable the Boogie and CHC encodings
+----------------------------------------------------------------------
+Date: 2026-11-17
+File: byteback-tool/src/main/java/byteback/tool/Main.java
+
+Goal
+  The CHC backend will get its own printer and encoder (the counterparts of Printer and
+  SceneToBplEncoder). The CLI must let the user turn each encoding on or off independently.
+
+New options (picocli, negatable)
+  --bpl / --no-bpl     Emit the Boogie encoding. Default: on (keeps the historical behavior).
+  --chc / --no-chc     Emit the CHC (SMT-LIB) encoding. Default: off.
+  --chc-output <path>  Output file for the CHC encoding. Default: the -o path with its extension
+                       replaced by .smt2 (e.g. -o out/Foo.bpl -> out/Foo.smt2).
+  -o / --output        Unchanged; description now says it is the Boogie output.
+
+New members
+  isBplEnabled(), isChcEnabled()   getters, in the style of the existing ones.
+  getChcOutputPath()               --chc-output if given, otherwise derived from -o.
+  withExtension(path, ext)         static helper; replaces the extension (logic previously inline
+                                   for the .vimp path).
+  validateBackendOptions()         run first thing in call(), before any Soot work. Rejects:
+                                     - both backends disabled;
+                                     - Boogie enabled without -o;
+                                     - CHC enabled without --chc-output and without -o;
+                                     - Boogie and CHC writing to the same file.
+                                   On error: prints "error: <message>" to stderr, exit code 2.
+  getBaseOutputPath()              -o if present, else the CHC output. Used to derive the .vimp
+                                   dump path, so a CHC-only run (--no-bpl --chc --chc-output X)
+                                   still has a place to write the .vimp dump (previously an NPE
+                                   when -o was missing).
+  encodeChc(scene, path)           placeholder hook for the CHC encoder. Currently throws
+                                   UnsupportedOperationException("The CHC backend is not
+                                   implemented yet"); a TODO shows the intended call
+                                   (ChcPrinter + SceneToChcEncoder).
+
+Changed behavior in call()
+  - Validation at the start (see above).
+  - .vimp path: withExtension(getBaseOutputPath(), ".vimp") instead of being derived from -o only.
+  - Final encoding step:
+        if (bplEnabled) { Printer + SceneToBplEncoder, as before }
+        if (chcEnabled) { encodeChc(scene, getChcOutputPath()) }
+  The scene passes (HeapReadTransformer etc.) still run once and are shared by both backends.
+
+Backwards compatibility
+  Existing invocations (-cp ... -c ... -o X.bpl) behave exactly as before: --bpl is on by
+  default and --chc is off. The LIT tests' %{byteback} substitution needs no change.
+
+Design notes
+  - Two independent flags instead of a single --backend bpl|chc|both: enabling/disabling one
+    backend does not require restating the other, and "both" comes for free (useful to compare
+    the two encodings of the same program).
+  - Exit code 2 for invalid options, matching picocli's own usage-error code.
+
+Verification
+  - ./gradlew :byteback-tool:installDist: builds successfully.
+  - Default run (-cp example -c ByteBackExample -o <scratch>/a.bpl): the pipeline started normally
+    (only the beginning of the output was inspected; the .bpl was not checked).
+  - A run without -o printed "error: the Boogie backend requires an output path (-o)" and exited 2.
+  - Not yet checked: --no-bpl --no-chc, --chc (expect UnsupportedOperationException until the
+    encoder exists), and same-file detection. The smoke-test script for these was interrupted.

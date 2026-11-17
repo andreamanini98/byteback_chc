@@ -76,8 +76,22 @@ public class Main implements Callable<Integer> {
 	@Option(names = { "--strict" }, description = "Enforce the absence of implicit exceptions")
 	public boolean transformStrictCheck = false;
 
-	@Option(names = { "-o", "--output" }, description = "Path to the output verification conditions")
+	@Option(names = { "-o", "--output" }, description = "Path to the output Boogie verification conditions")
 	private Path outputPath;
+
+	// Backend selection. Both flags are negatable (--no-bpl / --no-chc) so each encoding can be
+	// switched on or off independently; the defaults keep the historical behavior (Boogie only).
+	@Option(names = { "--bpl" }, negatable = true, defaultValue = "true", fallbackValue = "true",
+			description = "Emit the Boogie encoding (default: ${DEFAULT-VALUE}; disable with --no-bpl)")
+	private boolean bplEnabled;
+
+	@Option(names = { "--chc" }, negatable = true, defaultValue = "false", fallbackValue = "true",
+			description = "Emit the constrained Horn clause (SMT-LIB) encoding (default: ${DEFAULT-VALUE})")
+	private boolean chcEnabled;
+
+	@Option(names = { "--chc-output" },
+			description = "Path to the output CHC file (default: the -o path with extension .smt2)")
+	private Path chcOutputPath;
 
 	public boolean getHelp() {
 		return help;
@@ -107,6 +121,65 @@ public class Main implements Callable<Integer> {
 
 	public Path getOutputPath() {
 		return outputPath;
+	}
+
+	public boolean isBplEnabled() {
+		return bplEnabled;
+	}
+
+	public boolean isChcEnabled() {
+		return chcEnabled;
+	}
+
+	public Path getChcOutputPath() {
+		if (chcOutputPath != null) {
+			return chcOutputPath;
+		}
+
+		return withExtension(outputPath, ".smt2");
+	}
+
+	private static Path withExtension(final Path path, final String extension) {
+		return Path.of(path.toString().replaceFirst("\\.[^.]+$", "") + extension);
+	}
+
+	// Checks the backend options before any (expensive) Soot work is done. Returns an error message,
+	// or null when the combination is valid.
+	private String validateBackendOptions() {
+		if (!bplEnabled && !chcEnabled) {
+			return "no backend selected: enable at least one of --bpl or --chc";
+		}
+
+		if (bplEnabled && outputPath == null) {
+			return "the Boogie backend requires an output path (-o)";
+		}
+
+		if (chcEnabled && outputPath == null && chcOutputPath == null) {
+			return "the CHC backend requires an output path (--chc-output or -o)";
+		}
+
+		if (bplEnabled && chcEnabled && getChcOutputPath().toAbsolutePath().normalize()
+				.equals(outputPath.toAbsolutePath().normalize())) {
+			return "the Boogie and CHC outputs would be written to the same file: " + outputPath;
+		}
+
+		return null;
+	}
+
+	// Base path for auxiliary outputs (the .vimp dump): the Boogie output if present, otherwise the
+	// CHC output.
+	private Path getBaseOutputPath() {
+		return outputPath != null ? outputPath : getChcOutputPath();
+	}
+
+	// Entry point of the CHC backend. The CHC printer/encoder (the counterpart of Printer +
+	// SceneToBplEncoder) is not implemented yet; this is where it will be invoked.
+	private void encodeChc(final Scene scene, final Path path) {
+		// TODO: replace with the CHC encoder, e.g.
+		//   try (final ChcPrinter printer = new ChcPrinter(path.toString())) {
+		//       new SceneToChcEncoder(printer).encodeScene(scene);
+		//   }
+		throw new UnsupportedOperationException("The CHC backend is not implemented yet");
 	}
 
 	private CheckTransformer strictifyCheckTransformer(final CheckTransformer checkTransformer) {
@@ -140,6 +213,13 @@ public class Main implements Callable<Integer> {
 	};
 
 	public Integer call() throws Exception {
+		final String backendError = validateBackendOptions();
+
+		if (backendError != null) {
+			System.err.println("error: " + backendError);
+			return 2;
+		}
+
 		final long startTime = System.currentTimeMillis();
 		final Options options = Options.v();
 		final Scene scene = Scene.v();
@@ -277,7 +357,7 @@ public class Main implements Callable<Integer> {
 		// appended to it as the loop below progresses (see vimpWriter.println(body) further down,
 		// replacing the earlier System.out.println debug dump), and the writer is closed once after
 		// the loop so the file ends up holding exactly the bodies from this one execution.
-		final Path vimpOutputPath = Path.of(outputPath.toString().replaceFirst("\\.[^.]+$", "") + ".vimp");
+		final Path vimpOutputPath = withExtension(getBaseOutputPath(), ".vimp");
 		final PrintWriter vimpWriter = new PrintWriter(new FileWriter(vimpOutputPath.toFile(), false));
 
 		for (final SootClass sootClass : scene.getClasses()) {
@@ -718,8 +798,14 @@ public class Main implements Callable<Integer> {
 			hierarchyAxiomTagger.transformClass(sootClass);;
 		}
 
-		try (final Printer printer = new Printer(outputPath.toString())) {
-			new SceneToBplEncoder(printer).encodeScene(scene);
+		if (bplEnabled) {
+			try (final Printer printer = new Printer(outputPath.toString())) {
+				new SceneToBplEncoder(printer).encodeScene(scene);
+			}
+		}
+
+		if (chcEnabled) {
+			encodeChc(scene, getChcOutputPath());
 		}
 
 		final long endTime = System.currentTimeMillis();
