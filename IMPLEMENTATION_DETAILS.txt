@@ -65,3 +65,291 @@ Verification
   - A run without -o printed "error: the Boogie backend requires an output path (-o)" and exited 2.
   - Not yet checked: --no-bpl --no-chc, --chc (expect UnsupportedOperationException until the
     encoder exists), and same-file detection. The smoke-test script for these was interrupted.
+
+
+CHANGE 2 - First prototype of the CHC encoder (Vimp -> constrained Horn clauses)
+---------------------------------------------------------------------------------
+Date: 2026-11-17
+Follows IMPLEMENTATION_EXPLAINED.txt steps 3-11 (milestones A and B): scalar code, contracts,
+calls (with recursion), behaviors, top-level forall assertions, one-dimensional arrays of
+boolean/integral elements with the split array model. Nothing outside the files below changed;
+the Boogie backend is untouched.
+
+Files
+  Model, package byteback.syntax.chc (byteback-syntax/src/main/java/byteback/syntax/chc/), no
+  translation logic:
+    smt/SmtSort.java          sorts (Bool, Int, named heap sorts, SMT arrays)
+    smt/SmtTerm.java          immutable terms: Var, Lit, App (no binders)
+    smt/Smt.java              the only place with SMT-LIB / heap-theory operator names
+    ChcPredicate.java         predicate + argument sorts; apply() checks arity and sorts
+    ChcClause.java            rule or goal; variables = free variables of the terms
+    DefineFun.java            behaviors, java_div, java_rem
+    HeapDeclaration.java      declare-heap, one HeapArrayKind per array type (only the length)
+    ChcSystem.java            the whole output, in insertion order
+    SmtPrinter.java           THE NEW PRINTER: ChcSystem -> SMT-LIB through the existing Printer
+    ChcOptions.java           user classes, entry method names, integer mode
+    ChcDiagnostic(s).java     errors/warnings with codes U01-U12 (see ChcDiagnostic)
+    ChcEncodingException.java thrown before printing when diagnostics contain errors
+    ChcTranslationException.java  internal error (a bug), never caught
+  Translation, package byteback.syntax.scene.encoder.to_chc (next to to_bpl):
+    SceneToChcEncoder.java    THE NEW ENCODER, extends SceneEncoder like SceneToBplEncoder;
+                              encode(scene) builds the ChcSystem, encodeScene(scene) also prints
+    ChcMethodSelector.java    worklist from the entry methods -> Selection (procedures,
+                              behaviors in dependency order)
+    Selection.java
+    ChcSupportChecker.java    rejects unsupported constructs, all at once
+    OwnershipAnalysis.java    rejects programs where the split array model would be unsound
+    ChcContext.java           shared state of one encoding (system, options, models, summaries)
+    ChcNames.java             SMT symbols (methods named as in the Boogie output)
+    ChcTypes.java             supported Java types and their sorts
+    StateComponent.java, GlobalLayout.java, StateLayout.java, State.java   program state
+    MethodSummary.java        entry/exit predicates of a procedure
+    FreshVars.java            helper variables of one unit's clauses (%n0, %r1, ...)
+    Translation.java          term + guards + obligations
+    IntSemantics.java         unbounded / checked / wrap (nested classes), java_div/java_rem
+    HeapAccess.java           recognises HeapReadTransformer's array-read shape
+    ArrayTypes.java, ArrayModel.java, SplitArrayModel.java   heap objects and array contents
+    ValueToChcTranslator.java Vimp value -> Translation
+    ContractTranslator.java   pre/postconditions
+    UnitToChcTranslator.java  Vimp unit -> rule group (emit())
+    MethodToChcTranslator.java  layout, entry clauses, all units
+    BehaviorToChcTranslator.java  @Behavior -> define-fun
+  byteback-tool/src/main/java/byteback/tool/Main.java:
+    new options --chc-entry <names> (comma separated, default main) and
+    --chc-int-semantics unbounded|checked|wrap (default checked, validated with the other options);
+    encodeChc() now runs SceneToChcEncoder.encode() and prints with SmtPrinter; on unsupported
+    programs it prints the diagnostics, deletes the output file and the tool exits with code 3.
+
+Encoding (what a generated file contains)
+  - header comments: entries, procedures, behaviors, integer mode, array model, assumptions;
+  - (set-logic HORN), declare-heap with one kind per 1-D array type of the selected procedures
+    (int[] uses the reference names O_IntArr / IntArr / len; others Arr_<element>);
+  - one define-fun per behavior (heap first, as in ByteBack), java_div/java_rem when used;
+  - per procedure: entry/exit summary predicates and one predicate per Vimp unit; all predicates
+    of a method take the same arguments: %h, %h_in, %thr, [%ret], %p0.., locals sorted by name,
+    array contents (<local>!e);
+  - per unit: one goal per safety check (null, bounds, negsize, div0, overflow, assert,
+    precondition, postcondition), each assuming the earlier checks, and one rule per edge; each
+    clause is commented with "<Class.method> #<unit index>: <Vimp text> (-> #target)";
+  - (check-sat). sat = safe, unsat = some goal reachable.
+
+Decisions taken while implementing (deviations from / additions to the plan)
+  - SceneToChcEncoder extends SceneEncoder and takes a Printer, as the advisor asked
+    (symmetric with SceneToBplEncoder). It still builds everything before printing; Main calls
+    encode() and prints separately, so that nothing is written if encoding fails.
+  - The heap is always declared and always a state component, even for scalar programs
+    (Eldarica accepts a declare-heap without array kinds; checked). Behaviors take the heap as
+    first argument in ByteBack, so the Heap sort must exist anyway.
+  - System variables start with '%' (cannot occur in Java/Jimple local names); locals whose name
+    clashes with a generated symbol (e.g. "len") get "!v". Eldarica accepts '%', '$', '!' and
+    quoted |...#...@k| symbols (checked).
+  - Specifications (behaviors, contracts) use mathematical integers and their obligations are
+    not checked, as in ByteBack's Boogie encoding. Assert statements in procedures are checked
+    with the selected integer mode (their expressions are real Java bytecode).
+  - Free conditions and the pre/post assumption tags are ignored (sound: dropping an assumption
+    can only cause false alarms).
+  - Postconditions are checked at every yield, also on the exceptional path (as Boogie's ensures).
+  - A top-level forall in an assert: the bound variables become clause variables of the goal; the
+    rule continues without assuming the forall; obligations under the quantifier (e.g. bounds of
+    a[k]) are not checked (ByteBack's encoding does not check them either).
+  - Array element reads/writes in behaviors or contracts are rejected (U10), because the split
+    model's contents are not visible to a define-fun (plan Q13: needs the map model).
+  - Multidimensional arrays, objects, fields, strings, float/double, exceptions, integer bit
+    operations, old(...), exists, loop invariant statements are rejected with a diagnostic.
+  - OwnershipAnalysis rejects (U10) arrays passed to calls or returned, copies "b = a" where a stays
+    live, and entry methods with two or more array parameters. The map model (alias-safe) is not
+    implemented yet, so such programs are rejected rather than encoded differently.
+
+Verification (all run on 2026-11-17)
+  - ./gradlew :byteback-tool:installDist builds without errors.
+  - 19 small programs (Java sources compiled with javac -g, encoded with the CLI, solved with
+    Eldarica v2.3 -portfolio, 60 s timeout); all 19 gave the expected answer:
+        ScalarLoop (checked) sat               ScalarLoopBug (checked) unsat
+        Recursion (unbounded) sat              Recursion (checked) sat
+        PreBug: precondition violated, unsat   ArrayBounds: i <= a.length, unsat
+        ArrayFill: a[3] == 6, sat              DivZero: 100 / (x - 4), unsat
+        Overflow x + 10 with x >= MAX-7: unbounded sat, checked unsat, wrap unsat
+        AliasCall: array passed to a call -> exit code 3, U10, no .smt2 written
+        Objects: object allocation -> exit code 3, U01 diagnostics, no .smt2 written
+        Forall (forall j in bounds: a[j] > 0) sat; ForallBug unsat
+        EntryParams (precondition 0 <= a <= 1000, assert 2a <= 2000) sat
+        example/ByteBackExample.java (unbounded) sat in ~1.3 s (default engine) / ~4 s (portfolio)
+        BBExBug1 ("- 30" in loop 1) unsat; BBExBug2 (@Ensure returns >= 1000) unsat
+  - Not passing within 60 s: ByteBackExample in the default checked mode (proving no overflow of
+    res + arr[i] needs bounds on res and on the contents). With Eldarica's default engine and a
+    180 s timeout it answers sat after ~100 s.
+  - The Boogie path is unchanged: the default command (-o X.bpl) still writes only the .bpl and
+    exits 0.
+  - Two first-run surprises, both test errors and not encoder bugs: Soot's copy propagation
+    removes "b = a" (so a local copy is no aliasing in Vimp), and Soot's constant folding
+    computes 2147483647 + 1 with Java wrap-around before the backend sees it.
+  - The test programs and the runner script live in the session scratchpad (not in the repo);
+    no JUnit or LIT tests were added yet (plan step 19).
+
+Known limitations / next steps
+  - Source lines in comments and diagnostics are mostly missing (-1): the Vimp units created by
+    ByteBack's transformers carry neither LocationTag nor Soot line tags.
+  - Map array model (plan step 12), multidimensional arrays (13), static fields (16), live-local
+    projection (18), LIT/JUnit tests (19), ExprFolder fix (2).
+  - Checked mode can be much slower than unbounded on array programs (see above).
+
+
+CHANGE 3 - Documentation comments in the CHC backend; status section in the plan
+--------------------------------------------------------------------------------
+Date: 2026-11-17
+Files: every file added in CHANGE 2 (byteback-syntax/.../chc/** and .../scene/encoder/to_chc/*),
+IMPLEMENTATION_EXPLAINED.txt.
+
+  - Comments only, no code change: Javadoc on the public and non-obvious private methods
+    (what each produces, with the SMT shape where useful, e.g. the clauses of each unit kind in
+    UnitToChcTranslator, the declare-heap layout in HeapDeclaration, the printed clause layout in
+    SmtPrinter), section comments in the case analysis of ValueToChcTranslator, and the reasons
+    behind non-obvious choices (case order, evaluation order of checks, why a copy of an array
+    is safe, why free conditions are dropped, why %h_in exists).
+  - ChcDiagnostic: the Javadoc no longer claims that warnings W01/W02 are emitted (they are
+    reserved, not used yet).
+  - IMPLEMENTATION_EXPLAINED.txt: new section 5A "Implementation status" (milestones A and B
+    reached, C not; status of every step: DONE / ADAPTED / PARTIAL / TODO, with the differences
+    from the plan; recommended next steps), and the introduction now points to it.
+
+Verification: ./gradlew :byteback-tool:installDist builds; the 19 test programs of CHANGE 2 give
+the same answers as before (19 passed, 0 failed).
+
+Solver-robustness finding recorded in IMPLEMENTATION_EXPLAINED.txt section 5A (measured on the
+file written by run_example_chc.sh for example/ByteBackExample.java, main() without arguments,
+unbounded mode): Eldarica default options sat in 1.2 s; -portfolio and -lbe time out (90 s / 40 s),
+-abstract:off times out (as for the hand-written reference); -abstract:term/oct/relIneqs2,
+-splitClauses:0/2 and -stac answer sat in about 1.2 s. The hand-written reference answers sat with
+-lbe (0.8 s) and -portfolio (3.0 s).
+
+====================================================================================================
+5A. IMPLEMENTATION STATUS (2026-11-17, see IMPLEMENTATION_DETAILS.txt CHANGE 1 and CHANGE 2)
+====================================================================================================
+
+MILESTONE REACHED: B ("reference example reproduced from bytecode"), with caveats on solver
+robustness listed below. Milestone C is not reached (no map model, no multidimensional arrays).
+
+ Milestone A - scalar programs verified ............................................ REACHED
+   Evidence (IMPLEMENTATION_DETAILS.txt, CHANGE 2, Verification): scalar loops, contracts
+   checked at call sites, recursion through summaries, division by zero, the three integer
+   modes and an entry method with a precondition all give the expected sat/unsat answer.
+
+ Milestone B - reference example reproduced from bytecode .......................... REACHED
+   example/ByteBackExample.java is encoded automatically and Eldarica (default options) answers
+   sat in about 1.2 s (hand-written reference: 0.8 s). The two buggy variants of plan 9.4 ("- 30"
+   in loop 1, @Ensure requiring >= 1000) answer unsat. The output contains the expected parts:
+   (O_IntArr (IntArr 10)), ((as const (Array Int Int)) 0), store on the write, select on the
+   read, goals tagged null / bounds / precondition / postcondition / assert.
+   Caveats found after reaching it:
+     - only with --chc-int-semantics=unbounded; in the default checked mode the overflow goal of
+       positive_sum (res + arr[i]) makes Eldarica need ~100 s (it needs upper bounds on res and
+       on every array element; even the hand-written reference with that goal added fails with
+       Eldarica's default engine);
+     - the generated encoding is fast only thanks to Eldarica's preprocessing (clause inlining):
+       with -lbe or -portfolio it times out, while the reference solves in 0.8 s / 3 s. Cause:
+       one predicate per Vimp unit (38 predicates, up to 17 arguments) versus 3 predicates in the
+       reference. Remedy: step 18 (live locals) plus a new step "merge straight-line units into
+       one clause" (large-block encoding), see "next" below.
+
+ Milestone C - aliasing and multidimensional tests pass ........................ NOT REACHED
+   OwnershipAnalysis exists, but programs it finds unsafe are rejected (error U10) instead of
+   being encoded with the map model, which does not exist yet; multidimensional arrays are
+   rejected (U07).
+
+Status per step (DONE = implemented as described, ADAPTED = implemented with the differences
+listed, PARTIAL = part of the step, TODO = not started). File names are the actual ones.
+
+  1 CLI ......................... ADAPTED  Main.java. Instead of --backend: --bpl/--no-bpl (default
+                                           on) and --chc/--no-chc (default off), so both outputs can
+                                           be produced in one run (the advisor wanted the two
+                                           encoders selectable independently); --chc-output,
+                                           --chc-entry, --chc-int-semantics. Not yet:
+                                           --chc-array-model, --chc-max-unroll. Exit codes 2
+                                           (options) and 3 (unsupported program) as planned.
+  2 ExprFolder fix .............. TODO     (only needed for nested array reads in assertions)
+  3 SMT model ................... DONE     chc/smt/SmtSort, SmtTerm, Smt
+  4 CHC model, printer .......... ADAPTED  chc/*: as planned, plus ChcEncodingException (thrown
+                                           before printing). ChcOptions has no array-model /
+                                           unroll fields yet. Warnings W01/W02 are not emitted
+                                           (the header of the file states the same facts).
+  5 names ....................... ADAPTED  ChcNames: '#' is not a legal simple symbol, so method
+                                           predicates are quoted |...|; system variables use a
+                                           '%' prefix (%h, %thr, %p0, %n0) so they cannot clash
+                                           with Java locals.
+  6 encoder entry, selection .... ADAPTED  SceneToChcEncoder extends SceneEncoder and takes a
+                                           Printer, like SceneToBplEncoder (advisor's request);
+                                           encode(scene) builds without printing so Main can
+                                           write nothing on failure. Static initializers are not
+                                           selected (step 16).
+  7 support checker ............. DONE     ChcSupportChecker, for the subset implemented so far
+  8 state ....................... DONE     StateComponent, GlobalLayout (heap + heap at entry),
+                                           StateLayout, State
+  9 expressions ................. ADAPTED  Translation, IntSemantics (the three modes as nested
+                                           classes), HeapAccess, ValueToChcTranslator.
+                                           Specifications (behaviors, contracts) are translated
+                                           with mathematical integers and unchecked obligations,
+                                           as in ByteBack's Boogie encoding.
+ 10 units, methods, contracts ... DONE     UnitToChcTranslator, MethodToChcTranslator,
+                                           ContractTranslator, BehaviorToChcTranslator,
+                                           MethodSummary, ChcContext. Free conditions ignored.
+ 11 heap + split arrays ......... DONE     ArrayTypes, ArrayModel, SplitArrayModel (no separate
+                                           AbstractArrayModel: one implementation so far)
+ 12 ownership + map model ....... PARTIAL  OwnershipAnalysis done (rejects); MapArrayModel TODO
+ 13 multidimensional ............ TODO
+ 14 integer modes, range facts .. PARTIAL  all three modes work; range facts for entry-method
+                                           parameters done; facts for array contents TODO
+ 15 quantified assertions ....... PARTIAL  top-level forall in assert done; quantified pre/post-
+                                           conditions and loop invariants TODO
+ 16 static fields ............... TODO
+ 17 CLI polish .................. PARTIAL  summary line (predicates, clauses, goals) printed
+ 18 live locals ................. TODO     (now also needed for solver robustness, see above)
+ 19 tests ....................... TODO     19 test programs exist only outside the repository
+                                           (session scratchpad); no LIT/JUnit tests added
+ 20 script, README .............. PARTIAL  run_example_chc.sh exists in the repository (written
+                                           by the user); README not updated
+
+Next, in recommended order:
+  a. merge straight-line units into one clause and keep predicates only at method entry, jump
+     targets / loop heads and after calls (large-block encoding), plus step 18; check
+     ByteBackExample under default, -portfolio and -lbe;
+  b. optionally inline small non-recursive callees (as the reference does), which also helps
+     the checked mode;
+  c. step 19 (turn the scratchpad programs into LIT tests);
+  d. step 12 map model, then 13, to reach milestone C.
+CHANGE 3b - Expanded comment of HeapDeclaration.ObjectKind (comments only)
+  byteback-syntax/src/main/java/byteback/syntax/chc/HeapDeclaration.java: ObjectKind now documents
+  the two-layer cell layout (Object wrapper -> per-kind ADT -> len), each record field, the naming
+  scheme chosen by ArrayTypes, and how make/test/length are used (allocation, "null" goal, length
+  guard with a fresh variable in clauses vs inline selectors in define-funs). The example in the
+  old comment, which omitted the description argument, was corrected. No behaviour change.
+
+CHANGE 3c - Renamed HeapDeclaration.ObjectKind to HeapArrayKind
+  Every kind describes an array type (it has a length field), so ObjectKind was misleading.
+  Renamed in HeapDeclaration.java, ArrayTypes.java, SplitArrayModel.java; the record component
+  objectConstructor is now constructor (accessor constructor()). Comments and the references in
+  IMPLEMENTATION_DETAILS.txt / IMPLEMENTATION_EXPLAINED.txt updated. Java names only: the
+  generated SMT (O_IntArr, getIntArr, IntArr, len) is unchanged; 19/19 test programs pass.
+
+CHANGE 3d - HeapArrayKind moved to its own file
+  New byteback-syntax/src/main/java/byteback/syntax/chc/HeapArrayKind.java (top-level record,
+  same package, same code and comment). HeapDeclaration.java now only holds the list of kinds and
+  toSmt(); ArrayTypes.java and SplitArrayModel.java import byteback.syntax.chc.HeapArrayKind.
+  No behaviour change; build passes, array tests and ByteBackExample give the same results.
+
+CHANGE 3e - U04 message tells how to fix a missing class
+  ChcSupportChecker.java: new missingClassHint(method), appended to both U04 errors (procedural
+  call and behavior call to a method without a body). ByteBack converts only the -c classes to
+  Vimp, so a callee in another program class has no body. Messages:
+    ... which has no body (if D4 is part of your program, add -c D4)
+    ... which has no body (library methods cannot be encoded)          [java.*, javax.*, ...]
+    ... which has no body (abstract or native methods cannot be encoded)
+  Verified on a 5-class static-call program (FourStatic -> D4 -> B4/C4 -> A4): with only
+  -c FourStatic the message names D4; with all five classes it encodes and Eldarica says sat.
+  Note: the hint appears one level at a time (adding -c D4 then reveals B4 and C4).
+
+CHANGE 3f - Expanded comments of ChcMethodSelector (comments only)
+  ChcMethodSelector.java: class comment now lists the three Selection lists and what each becomes
+  in SMT, and what the selector does not do (support check, aliasing, -c visibility / U04);
+  step comments in select() detail the entry matching (by name, overloads included), the
+  worklist (visited set, deterministic order, ExternalRef skipped) and the two behavior sources;
+  sortByDependency/visit explain why callees come first and the role of "done". No code change.

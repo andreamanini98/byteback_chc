@@ -2,15 +2,22 @@ package byteback.tool;
 
 import java.io.File;
 import java.io.FileWriter;
+import java.io.IOException;
 import java.io.PrintWriter;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 
+import byteback.syntax.chc.ChcEncodingException;
+import byteback.syntax.chc.ChcOptions;
+import byteback.syntax.chc.ChcSystem;
+import byteback.syntax.chc.SmtPrinter;
 import byteback.syntax.printer.Printer;
 import byteback.syntax.scene.encoder.to_bpl.SceneToBplEncoder;
+import byteback.syntax.scene.encoder.to_chc.SceneToChcEncoder;
 import byteback.syntax.scene.transformer.ConditionsTagPropagator;
 import byteback.syntax.scene.transformer.ImplementationPropagator;
 import byteback.syntax.scene.transformer.MethodResolver;
@@ -93,6 +100,14 @@ public class Main implements Callable<Integer> {
 			description = "Path to the output CHC file (default: the -o path with extension .smt2)")
 	private Path chcOutputPath;
 
+	@Option(names = { "--chc-entry" }, split = ",",
+			description = "Entry method name(s) for the CHC encoding, searched in the -c classes (default: main)")
+	private List<String> chcEntryMethods = new ArrayList<>();
+
+	@Option(names = { "--chc-int-semantics" }, defaultValue = "checked",
+			description = "Integer semantics of the CHC encoding: unbounded, checked or wrap (default: ${DEFAULT-VALUE})")
+	private String chcIntSemantics;
+
 	public boolean getHelp() {
 		return help;
 	}
@@ -163,6 +178,14 @@ public class Main implements Callable<Integer> {
 			return "the Boogie and CHC outputs would be written to the same file: " + outputPath;
 		}
 
+		if (chcEnabled) {
+			try {
+				ChcOptions.parseIntMode(chcIntSemantics);
+			} catch (final IllegalArgumentException exception) {
+				return exception.getMessage();
+			}
+		}
+
 		return null;
 	}
 
@@ -172,14 +195,34 @@ public class Main implements Callable<Integer> {
 		return outputPath != null ? outputPath : getChcOutputPath();
 	}
 
-	// Entry point of the CHC backend. The CHC printer/encoder (the counterpart of Printer +
-	// SceneToBplEncoder) is not implemented yet; this is where it will be invoked.
-	private void encodeChc(final Scene scene, final Path path) {
-		// TODO: replace with the CHC encoder, e.g.
-		//   try (final ChcPrinter printer = new ChcPrinter(path.toString())) {
-		//       new SceneToChcEncoder(printer).encodeScene(scene);
-		//   }
-		throw new UnsupportedOperationException("The CHC backend is not implemented yet");
+	// Entry point of the CHC backend: the counterpart of Printer + SceneToBplEncoder. The encoder
+	// builds the whole Horn clause system before printing, and throws ChcEncodingException (with
+	// every unsupported construct listed) before writing anything; the file that the Printer
+	// already created is then deleted, so a stale or empty .smt2 is never mistaken for a result.
+	// Returns the exit code: 0 on success, 3 if the program cannot be encoded.
+	private int encodeChc(final Scene scene, final Path path) throws IOException {
+		final var chcOptions = new ChcOptions(startingClasses, chcEntryMethods,
+				ChcOptions.parseIntMode(chcIntSemantics));
+		final var encoder = new SceneToChcEncoder(null, chcOptions);
+		final ChcSystem system;
+
+		try {
+			system = encoder.encode(scene);
+		} catch (final ChcEncodingException exception) {
+			exception.getDiagnostics().printTo(System.err);
+			Files.deleteIfExists(path);
+			return 3;
+		}
+
+		try (final Printer printer = new Printer(path.toString())) {
+			new SmtPrinter(printer).print(system);
+		}
+
+		encoder.getDiagnostics().printTo(System.err);
+		System.out.println("CHC encoding written to " + path + " (" + system.getPredicates().size() + " predicates, "
+				+ system.getClauses().size() + " clauses, " + system.getGoalCount() + " goals)");
+
+		return 0;
 	}
 
 	private CheckTransformer strictifyCheckTransformer(final CheckTransformer checkTransformer) {
@@ -805,7 +848,11 @@ public class Main implements Callable<Integer> {
 		}
 
 		if (chcEnabled) {
-			encodeChc(scene, getChcOutputPath());
+			final int chcExitCode = encodeChc(scene, getChcOutputPath());
+
+			if (chcExitCode != 0) {
+				return chcExitCode;
+			}
 		}
 
 		final long endTime = System.currentTimeMillis();
