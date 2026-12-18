@@ -8,14 +8,20 @@ import soot.ByteType;
 import soot.CharType;
 import soot.IntType;
 import soot.LongType;
+import soot.RefType;
 import soot.ShortType;
+import soot.SootClass;
 import soot.Type;
 
 /**
  * Java types supported by the CHC backend and their SMT sorts.
  *
  * boolean -> Bool; byte, short, char, int, long -> Int (with range facts / checks depending on the
- * integer mode); arrays -> Addr (the array object lives on the heap).
+ * integer mode); arrays and objects of user classes -> Addr (they live on the heap).
+ *
+ * A user class is a class of the analysed program, as opposed to the Java library and to
+ * ByteBack's specification library (BBLib): only user classes get a heap kind (HeapClassKind);
+ * library types such as String are not supported, except as opaque array elements (String[] args).
  */
 public final class ChcTypes {
 
@@ -37,9 +43,25 @@ public final class ChcTypes {
 				&& isScalar(arrayType.getElementType());
 	}
 
+	/** A class of the analysed program (not java.*, not BBLib, not a phantom class). */
+	public static boolean isUserClass(final SootClass sootClass) {
+		return !sootClass.isPhantom() && !sootClass.isJavaLibraryClass()
+				&& !sootClass.getName().startsWith("byteback.specification.");
+	}
+
+	/** The type of a reference to an object of a user class. */
+	public static boolean isUserClassType(final Type type) {
+		return type instanceof final RefType refType && refType.hasSootClass() && isUserClass(refType.getSootClass());
+	}
+
+	/** References the backend can represent: arrays and objects of user classes (sort Addr). */
+	public static boolean isReference(final Type type) {
+		return type instanceof ArrayType || isUserClassType(type);
+	}
+
 	/** Types that can be stored in a state component. */
 	public static boolean isEncodable(final Type type) {
-		return isScalar(type) || type instanceof ArrayType;
+		return isScalar(type) || isReference(type);
 	}
 
 	public static SmtSort sortOf(final Type type) {
@@ -51,7 +73,7 @@ public final class ChcTypes {
 			return SmtSort.INT;
 		}
 
-		if (type instanceof ArrayType) {
+		if (isReference(type)) {
 			return SmtSort.ADDR;
 		}
 

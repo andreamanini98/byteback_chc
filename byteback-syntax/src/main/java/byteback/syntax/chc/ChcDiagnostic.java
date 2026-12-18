@@ -11,10 +11,12 @@ import soot.tagkit.Host;
 /**
  * An error or warning of the CHC backend, with its source position.
  *
- * Codes: U01 objects / instance members, U02 string or class constants, U03 exceptions, U04 call
- * to a method without body, U05 float/double, U06 integer bit operations / variable shifts, U07
- * unsupported array use, U08 quantifier position, U09 old(...), U10 aliasing (split model unsafe),
- * U11 other construct, U12 recursive behavior. Warning codes (W01 unbounded integers, W02 ignored
+ * Codes: U01 unsupported types and members (library classes, static fields, instanceof, abstract
+ * allocation), U02 string or class constants, U03 exceptions, U04 call to a method without body,
+ * U05 float/double, U06 integer bit operations / variable shifts, U07 unsupported array use, U08
+ * quantifier position, U09 old(...), U10 aliasing (split model forced but unsafe) or array access
+ * in a specification, U11 other construct, U12 recursive behavior, U13 instance call that an
+ * override could intercept (virtual dispatch). Warning codes (W01 unbounded integers, W02 ignored
  * assumption) are reserved by the plan but not emitted yet: the same information is written in
  * the header of the generated file.
  *

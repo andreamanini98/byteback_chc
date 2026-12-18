@@ -108,6 +108,19 @@ public class Main implements Callable<Integer> {
 			description = "Integer semantics of the CHC encoding: unbounded, checked or wrap (default: ${DEFAULT-VALUE})")
 	private String chcIntSemantics;
 
+	// Array model of the CHC encoding (milestone C): split is fast but only sound without
+	// aliasing, map is alias-safe; auto picks split when OwnershipAnalysis proves it sound.
+	@Option(names = { "--chc-array-model" }, defaultValue = "auto",
+			description = "Array model of the CHC encoding: auto, split or map (default: ${DEFAULT-VALUE})")
+	private String chcArrayModel;
+
+	// Per-call-site copies of non-recursive callees (on by default): Eldarica cannot share one
+	// summary of a heap-changing method (e.g. a constructor) between several call sites.
+	@Option(names = { "--chc-inline" }, negatable = true, defaultValue = "true", fallbackValue = "true",
+			description = "Copy the clauses of non-recursive callees for each call site (default: ${DEFAULT-VALUE};"
+					+ " disable with --no-chc-inline)")
+	private boolean chcInline;
+
 	public boolean getHelp() {
 		return help;
 	}
@@ -181,6 +194,7 @@ public class Main implements Callable<Integer> {
 		if (chcEnabled) {
 			try {
 				ChcOptions.parseIntMode(chcIntSemantics);
+				ChcOptions.parseArrayModel(chcArrayModel);
 			} catch (final IllegalArgumentException exception) {
 				return exception.getMessage();
 			}
@@ -202,7 +216,7 @@ public class Main implements Callable<Integer> {
 	// Returns the exit code: 0 on success, 3 if the program cannot be encoded.
 	private int encodeChc(final Scene scene, final Path path) throws IOException {
 		final var chcOptions = new ChcOptions(startingClasses, chcEntryMethods,
-				ChcOptions.parseIntMode(chcIntSemantics));
+				ChcOptions.parseIntMode(chcIntSemantics), ChcOptions.parseArrayModel(chcArrayModel), chcInline);
 		final var encoder = new SceneToChcEncoder(null, chcOptions);
 		final ChcSystem system;
 

@@ -353,3 +353,179 @@ CHANGE 3f - Expanded comments of ChcMethodSelector (comments only)
   step comments in select() detail the entry matching (by name, overloads included), the
   worklist (visited set, deterministic order, ExternalRef skipped) and the two behavior sources;
   sortByDependency/visit explain why callees come first and the role of "done". No code change.
+
+
+CHANGE 4 - Milestone C: aliasing (map array model), multidimensional arrays, objects (new)
+-----------------------------------------------------------------------------------------------
+Date: 2026-11-23
+Follows IMPLEMENTATION_EXPLAINED.txt steps 2, 12 and 13, and goes beyond the plan's scope (1.4)
+by supporting objects of user classes created with "new" (requested). Also implements next-step
+(b) of section 5A (inlining of non-recursive callees), which objects made necessary.
+
+MILESTONE REACHED: C ("aliasing and multidimensional tests pass"), plus objects of user classes.
+All 62 regression tests of chc-tests/ pass (19 from CHANGE 2, 43 new); ByteBack's own LIT tests
+(test-java-17, Boogie) are unchanged: 23 passed, 3 unsupported, 0 failed.
+
+1. Front-end fix (plan step 2)
+  byteback-syntax/.../body/transformer/ExprFolder.java
+    substituteFrom no longer folds an expression into a box that cannot hold it (the base of an
+    ArrayRef only accepts a plain local): the helper local stays where it is. Before, every
+    program with "row = m[i]; row[j] = v" (any int[][]) crashed ByteBack with "Box
+    JimpleLocalBox(..) cannot contain value ... AggregateExpr", for both backends. Soot's
+    setValue throws exactly when canContainValue is false, so programs that worked before are
+    folded exactly as before (confirmed by the LIT run above).
+
+2. Heap kinds for arrays of any dimension and for user classes
+  chc/HeapKind.java (new)          sealed interface of a constructor of the Object sort: names,
+                                   fields, test (is-O_K), make, select.
+  chc/HeapClassKind.java (new)     one per concrete user class: ADT C_<class> with one field per
+                                   instance field (inherited first), selectors "<class>.<field>"
+                                   ("<class>.<superclass>.<field>" when inherited); makeDefault
+                                   (0 / false / null), update (one field replaced).
+  chc/HeapArrayKind.java           implements HeapKind (fields() = [length]).
+  chc/HeapDeclaration.java         List<HeapKind>; prints each ADT with its field list.
+  chc/smt/Smt.java                 write(h, a, o) = heap.write (field writes).
+  to_chc/HeapTypes.java (new)      replaces ArrayTypes.java (deleted). Collects the array types
+                                   (closed under element types: int[][] brings int[]) and user
+                                   classes (closed under field types and loaded subclasses) of
+                                   the selected procedures and behaviors. Answers kindsOf(type),
+                                   instanceTest, typeFact (a reference read from the heap is null
+                                   or of a kind of its static type), kindsWithField.
+                                   Naming: int[] keeps IntArr; other arrays Arr_<elem>, with
+                                   int[][] -> Arr_int_1 (element dimension count).
+  to_chc/ChcTypes.java             isUserClass / isUserClassType / isReference; objects of user
+                                   classes have sort Addr. User class = not java.*, not BBLib,
+                                   not phantom.
+  to_chc/ChcNames.java             "C_" reserved as a prefix (a local "C_x" gets "!v").
+
+3. Array models (plan step 12)
+  to_chc/ArrayModel.java           + globalComponents() (state shared by all methods), copy() now
+                                   returns an Effect (a row m[i] or field p.f has checks).
+  to_chc/AbstractArrayModel.java   (new) the common heap part: length, shape (null check and
+                                   length guard), bounds.
+  to_chc/SplitArrayModel.java      unchanged encoding, now on top of AbstractArrayModel.
+  to_chc/MapArrayModel.java (new)  alias-safe model: global maps %MI (Addr -> Array Int Int),
+                                   %MB (-> Bool), %MR (-> Addr: rows, arrays of objects), only
+                                   those needed. a[i] = (select (select M a) i); a[i] = v is
+                                   M := (store M a (store (select M a) i v)); new resets M at the
+                                   new address; b = a copies the address only. Reference elements
+                                   get the Java type fact as a guard.
+  to_chc/GlobalLayout.java         the heap plus the model's globals, each with a "_in" copy
+                                   (%MI_in, ...); they flow through summaries like the heap.
+  to_chc/OwnershipAnalysis.java    returns Result(splitSafe, reason) instead of reporting errors.
+                                   Unsafe: array of references / newmultiarray, array passed to
+                                   or returned by a call, array stored in or read from a field or
+                                   array, live copy b = a, entry with >= 2 array parameters.
+  to_chc/SceneToChcEncoder.java    chooseArrayModel: auto (default) = split if safe else map;
+                                   split forced on an unsafe program = error U10; map forced.
+                                   The choice and its reason are written in the output header.
+  chc/ChcOptions.java, Main.java   --chc-array-model auto|split|map.
+
+4. Multidimensional allocation (plan step 13)
+  to_chc/MultiArrayAllocator.java (new)  newmultiarray allocates a distinct array at every level
+                                   (new int[3][] keeps null rows). Case A (sizes of the levels
+                                   with children constant, at most 64 arrays): everything in the
+                                   unit's rule, a chain of fresh variables per allocation. Case B
+                                   (symbolic sizes): an allocation loop with one predicate per
+                                   level, "<method>@k.alloc<l>"(state, sizes, addresses, row
+                                   counters), clauses "fill row" and "done". Map model only.
+  to_chc/UnitToChcTranslator.java  translateMultiArray: "negsize" goal per size, then the
+                                   allocator.
+  to_chc/HeapAccess.java           staticType(value): the Java type of a folded heap read
+                                   (lengthof m[2] has a Box<Pointer<int[]>> node type in Vimp).
+
+5. Objects of user classes (new, beyond the plan's scope)
+  to_chc/ObjectModel.java (new)    new C: heap.alloc of a cell with default fields; p.f and
+                                   p.f = v: fields bound to fresh variables by the guard
+                                   (=> (is-O_C o) (= o (O_C (C %f1 .. %fn)))), write = heap.write
+                                   of the rebuilt cell; obligation "null"; with subclasses an ite
+                                   on the testers of every kind having the field; receiver check
+                                   of instance calls; reference casts (obligation "cast").
+  to_chc/HeapAccess.java           asFieldRead: store.read(heap, p, FieldPointer(f)) and plain
+                                   field refs.
+  to_chc/StateLayout.java          receiver component %this (Kind.RECEIVER) and inputs()
+                                   = [this,] parameters.
+  to_chc/MethodSummary.java        instance methods take the receiver as first input.
+  to_chc/ValueToChcTranslator.java @this, field reads, reference casts; forContract takes the
+                                   method so contracts of instance methods see @this.
+  to_chc/UnitToChcTranslator.java  identity r0 := @this; field writes; "call x := (new @C)"
+                                   (translateNew); java.lang.Object.<init>() is a no-op;
+                                   instance calls check "null receiver of m" and are resolved
+                                   statically.
+  to_chc/MethodToChcTranslator.java entry facts use HeapTypes.typeFact for every reference
+                                   parameter (arrays and objects).
+  to_chc/ChcSupportChecker.java    accepts instance methods of user classes, @this, instance
+                                   fields of encodable types, new of a concrete user class,
+                                   arrays of any dimension and element type (element access needs
+                                   an encodable element type), array values from rows/fields/
+                                   casts, returning arrays. Rejects static fields (U01),
+                                   instanceof (U01), allocation of library or abstract classes
+                                   (U01), and a call that an override in a subclass could
+                                   intercept (new code U13). Array element access in a
+                                   specification is still U10 (both models).
+  to_chc/ChcMethodSelector.java    entries must be static; computes the recursive procedures.
+  chc/ChcDiagnostic.java           code list updated (U13).
+
+6. Inlining of non-recursive callees (plan section 5A, next step b)
+  Problem found while testing objects: three constructor calls in a row timed out in Eldarica
+  (every engine, including -sym), while the same allocations and field writes written directly
+  in main took 1.2 s. Cause: a call returns through a non-linear clause P_k(s), exit_m(..) =>
+  P_k+1(..); for a method that writes the heap the solver needs a summary saying which cells it
+  leaves unchanged (a frame property quantifier-free interpolants cannot express). Copying the
+  summary per call site did not help (measured, then reverted).
+  Fix: a call to a non-recursive method is inlined. A copy of the callee is translated for the
+  call site (predicates "m[c]@k"); its state is the callee's own state followed by the frame,
+  the caller's non-global components (%F_<name>, Kind.FRAME); the call rule leads to the copy's
+  first predicate and the copy's yield back to the caller's next unit. All clauses are linear.
+  Recursive methods (Selection.recursive) keep their entry/exit summaries.
+  Files: ChcContext (inlines, newCopy, shared summaries queue, MAX_COPIES = 500),
+  UnitToChcTranslator (translateInlinedCall, returnToCaller), MethodToChcTranslator
+  (translateInlined), StateLayout (frame, state(values), copy id), StateComponent (FRAME),
+  ChcNames (method(m, copy)), SceneToChcEncoder (worklist of summaries; header line "calls:"),
+  ChcOptions/Main (--chc-inline / --no-chc-inline, default on).
+  Effect (Eldarica, seconds):
+                                              before      after
+    3 constructors + field read (unsat)        10.5        0.21
+    linked list of 3 Points (ObjLinkedBug)    >60 (all)    0.2
+    ByteBackExample checked, default engine    ~100        40.8
+    ByteBackExample checked, -portfolio        >60          3.8
+    ByteBackExample unbounded, default          1.2         1.0
+  -lbe still times out on ByteBackExample (one predicate per unit; large-block encoding, next
+  step a, is still to do).
+
+7. Regression tests (new: chc-tests/)
+  chc-tests/run.sh, chc-tests/tests.txt, chc-tests/src/*.java, chc-tests/.gitignore (build/).
+  The 19 programs of CHANGE 2 lived in a session scratchpad that was lost; they are recreated
+  here, inside the repository. Usage: chc-tests/run.sh [name-pattern]; each tests.txt line is
+  "<Class> <int-mode> <expected sat|unsat|exitN> [byteback-tool options]". Solver: Eldarica
+  -portfolio, 60 s (the default engine answers "Predicate generation failed" on BBExBug1/2).
+  Every new "sat" test has a buggy twin that must be "unsat", so a vacuous encoding fails.
+  New programs: AliasLocal(Bug), AliasCallBug, TwoParams(Bug) (two entry arrays may alias),
+  Multi2D(Bug) (rows are distinct), Multi3D(Bug), MultiPartial (new int[3][]), MultiNullRow,
+  MultiRowAlias(Bug) (m[1] = m[0]), MultiSymbolic(Bug) (allocation loop), ObjPoint(Bug),
+  ObjAlias(Bug), ObjNull, ObjLinked(Bug), ObjInherit (subclass, cast), ObjCastBug,
+  ObjOverride (U13), ObjArrayField(Bug) (array in a field: map model), ObjArray, ObjArrayNull,
+  ObjContract(Bug) (behavior reading a field), ObjEntry(Bug) (two entry objects may alias),
+  ObjRecursion(Bug) (recursion through summaries next to inlining), and --chc-array-model
+  split/map and --no-chc-inline variants. Changed expectations: AliasCall and Objects were
+  "exit3" (rejected) and are now encoded ("sat").
+
+Programs of example/ (not tests, checked by hand)
+  ArrayAccess sat; MultidimensionalArrayUnsound unsat (correct: a[1] of new int[4][4] is not
+  null; the file says ByteBack's Boogie encoding gets this wrong); MyIntegerClass sat (with
+  -c 'MyIntegerClass$MyInteger'); IntegerLoopOverClassLength unsat (correct: args may be null,
+  so args.length can throw); MultidimensionalArrayIndicesWrite and NonLinearArithmetic rejected
+  (static fields, try/catch); TranslationFailure rejected (allocates a NullPointerException);
+  MyIntegerClass100 (100 objects, 100 invariants) times out at 60 s.
+
+Limitations (known, documented in the code)
+  - Static fields (plan step 16), instanceof, exceptions as values: still rejected.
+  - Instance calls are resolved statically; calls an override could intercept are rejected
+    (U13). Closed world: the subclasses of a type are the loaded ones.
+  - Array covariance (a B[] in an A[] variable) is not modelled: spurious "null"
+    counterexample possible, never a wrong "sat". ArrayStoreException is not checked.
+  - Contracts and behaviors cannot read array contents (U10); they can read object fields.
+  - Inlining unfolds the call tree below non-recursive methods: exponential in the worst case,
+    bounded by MAX_COPIES (500), after which calls go through summaries.
+  - Field and array element reads from an arbitrary heap get no integer range facts (as before
+    for arrays): possible false alarms in checked mode only.

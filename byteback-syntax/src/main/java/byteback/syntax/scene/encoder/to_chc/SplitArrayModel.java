@@ -1,5 +1,7 @@
 package byteback.syntax.scene.encoder.to_chc;
 
+import java.util.List;
+
 import byteback.syntax.chc.ChcTranslationException;
 import byteback.syntax.chc.HeapArrayKind;
 import byteback.syntax.chc.smt.Smt;
@@ -23,14 +25,12 @@ import soot.jimple.NullConstant;
  *
  * Reads and writes are select/store on the contents component; the heap is only changed by
  * allocations. Sound only if an array can be reached through a single local, which
- * OwnershipAnalysis guarantees before this model is chosen.
+ * OwnershipAnalysis guarantees before this model is chosen (otherwise MapArrayModel is used).
  */
-public class SplitArrayModel implements ArrayModel {
+public class SplitArrayModel extends AbstractArrayModel {
 
-	private final ArrayTypes types;
-
-	public SplitArrayModel(final ArrayTypes types) {
-		this.types = types;
+	public SplitArrayModel(final HeapTypes types) {
+		super(types);
 	}
 
 	@Override
@@ -38,10 +38,16 @@ public class SplitArrayModel implements ArrayModel {
 		return "split (contents of each array local are a separate SMT array; no aliasing possible)";
 	}
 
+	/** No global component: the contents belong to the locals. */
+	@Override
+	public List<StateComponent> globalComponents() {
+		return List.of();
+	}
+
 	/**
 	 * "a!e" of sort (Array Int Int) / (Array Int Bool) for a local a of type T[] with T scalar.
 	 * Arrays of other element types (e.g. String[] args) have no contents component: their
-	 * elements cannot be accessed (rejected by the checker), only their length.
+	 * elements cannot be accessed in a program for which this model is chosen, only their length.
 	 */
 	@Override
 	public StateComponent contentsComponent(final Local local, final String rawName) {
@@ -55,46 +61,6 @@ public class SplitArrayModel implements ArrayModel {
 				StateComponent.Kind.LOCAL_CONTENTS, local);
 	}
 
-	/**
-	 * The heap part of an access to the array at {@code address}: the null/type obligation and its
-	 * length. Outside define-funs the length is a helper variable n bound by the guard
-	 *   (=> (is-O_T (heap.read h a)) (= (heap.read h a) (O_T (T n))))
-	 * The guard is an implication so that it can be assumed in the "null" goal as well (where the
-	 * plain equality of the reference would be false and make the goal unreachable); once the
-	 * tester holds, it is the reference's equality.
-	 */
-	private Translation shape(final Type type, final Translation address, final ValueToChcTranslator translator) {
-		final HeapArrayKind kind = types.kindOf(type);
-		final SmtTerm object = Smt.read(translator.heap(), address.term());
-
-		if (translator.inline()) {
-			return Translation.combine(kind.length(object), address).withObligation(kind.test(object), "null");
-		}
-
-		final SmtTerm length = translator.fresh().var("n", SmtSort.INT);
-
-		return Translation.combine(length, address)
-				.withGuard(Smt.implies(kind.test(object), Smt.eq(object, kind.make(length))))
-				.withObligation(kind.test(object), "null");
-	}
-
-	/** Adds the obligation 0 <= i < n, where n is the length produced by shape(). */
-	private static Translation bounds(final Translation shape, final Translation index) {
-		final SmtTerm i = index.term();
-
-		return Translation.combine(i, shape)
-				.withObligation(Smt.and(Smt.le(Smt.ZERO, i), Smt.lt(i, shape.term())), "bounds");
-	}
-
-	/** The local an array access goes through (in Vimp the base of an access is always a local). */
-	private Local baseLocal(final Value base) {
-		if (Vimp.v().unnest(base) instanceof final Local local) {
-			return local;
-		}
-
-		throw new ChcTranslationException("Array base is not a local: " + base);
-	}
-
 	private StateComponent contents(final Local local, final ValueToChcTranslator translator) {
 		final StateComponent component = translator.layout().contents(local);
 
@@ -103,14 +69,6 @@ public class SplitArrayModel implements ArrayModel {
 		}
 
 		return component;
-	}
-
-	/** lengthof a  ->  %n with guard (=> (is-O_T (heap.read h a)) (= (heap.read h a) (O_T (T %n)))) */
-	@Override
-	public Translation length(final Value base, final ValueToChcTranslator translator) {
-		final Value unnested = Vimp.v().unnest(base);
-
-		return shape(unnested.getType(), translator.translate(unnested), translator);
 	}
 
 	/**
@@ -160,7 +118,7 @@ public class SplitArrayModel implements ArrayModel {
 			final ValueToChcTranslator translator) {
 		final Translation size = translator.toInt(translator.translate(expression.getSize()));
 		final Translation checked = size.withObligation(Smt.ge(size.term(), Smt.ZERO), "negsize");
-		final HeapArrayKind kind = types.kindOf(expression.getType());
+		final HeapArrayKind kind = types.arrayKind(expression.getType());
 		final SmtTerm heap = state.get(translator.layout().heap());
 		final SmtTerm pair = Smt.alloc(heap, kind.make(size.term()));
 		State result = state.with(translator.layout().heap(), Smt.allocHeap(pair))
@@ -182,13 +140,17 @@ public class SplitArrayModel implements ArrayModel {
 	 * diverge. x = null: only the address changes.
 	 */
 	@Override
-	public State copy(final Local target, final Value source, final State state,
+	public Effect copy(final Local target, final Value source, final State state,
 			final ValueToChcTranslator translator) {
 		final Value unnested = Vimp.v().unnest(source);
 		final StateComponent targetComponent = translator.layout().local(target);
 
 		if (unnested instanceof NullConstant) {
-			return state.with(targetComponent, Smt.NULL);
+			return new Effect(Translation.of(null), state.with(targetComponent, Smt.NULL));
+		}
+
+		if (!(unnested instanceof Local)) {
+			throw new ChcTranslationException("The split array model only copies array locals: " + source);
 		}
 
 		final Local sourceLocal = baseLocal(unnested);
@@ -200,7 +162,7 @@ public class SplitArrayModel implements ArrayModel {
 			result = result.with(targetContents, state.get(sourceContents));
 		}
 
-		return result;
+		return new Effect(Translation.of(null), result);
 	}
 
 }

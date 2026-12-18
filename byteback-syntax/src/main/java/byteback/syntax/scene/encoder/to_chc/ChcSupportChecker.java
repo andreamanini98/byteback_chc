@@ -24,14 +24,19 @@ import byteback.syntax.scene.type.declaration.member.method.body.value.ReturnRef
 import byteback.syntax.scene.type.declaration.member.method.body.value.ThrownRef;
 import byteback.syntax.scene.type.declaration.member.method.body.value.UnitConstant;
 import byteback.syntax.scene.type.declaration.member.method.body.value.analyzer.VimpTypeInterpreter;
+import byteback.syntax.scene.type.declaration.member.method.body.value.TypeConstant;
 import byteback.syntax.scene.type.declaration.member.method.reference.ExternalRef;
+import byteback.syntax.scene.type.declaration.member.method.reference.NewRef;
 import byteback.syntax.scene.type.declaration.member.method.tag.BehaviorTagMarker;
 import byteback.syntax.scene.type.declaration.member.method.tag.PreludeTagAccessor;
 import soot.ArrayType;
 import soot.DoubleType;
 import soot.FloatType;
 import soot.Local;
+import soot.RefType;
+import soot.Scene;
 import soot.SootClass;
+import soot.SootField;
 import soot.SootMethod;
 import soot.Type;
 import soot.Unit;
@@ -145,12 +150,16 @@ public class ChcSupportChecker {
 		diagnostics.error(code, message, site.method(), site.unit(), site.index());
 	}
 
-	/** A procedure: static, no try/catch, supported parameter/return types, units, contracts. */
+	/**
+	 * A procedure: static, or an instance method of a user class (milestone C); no try/catch;
+	 * supported parameter/return types, units, contracts. Returning an array is accepted: whether
+	 * it aliases is decided by OwnershipAnalysis, which then selects the map array model.
+	 */
 	private void checkProcedure(final SootMethod method) {
 		final var site = new Site(method, null, -1);
 
-		if (!method.isStatic()) {
-			error("U01", "instance methods are not supported", site);
+		if (!method.isStatic() && !ChcTypes.isUserClass(method.getDeclaringClass())) {
+			error("U01", "instance methods of " + method.getDeclaringClass().getName() + " are not supported", site);
 		}
 
 		if (!method.getActiveBody().getTraps().isEmpty()) {
@@ -161,9 +170,7 @@ public class ChcSupportChecker {
 			checkType(type, site);
 		}
 
-		if (method.getReturnType() instanceof ArrayType) {
-			error("U10", "returning an array is not supported (it would alias the array)", site);
-		} else if (!(method.getReturnType() instanceof soot.VoidType)) {
+		if (!(method.getReturnType() instanceof soot.VoidType)) {
 			checkType(method.getReturnType(), site);
 		}
 
@@ -196,25 +203,43 @@ public class ChcSupportChecker {
 		checkValue(BehaviorToChcTranslator.returnedValue(behavior), Position.SPECIFICATION, site);
 	}
 
-	/** Types that can be held in a variable: boolean, integral types, arrays. */
+	/**
+	 * Types that can be held in a variable: boolean, integral types, arrays of any dimension
+	 * (milestone C: multidimensional arrays are encoded by the map array model), and objects of
+	 * user classes. Arrays of other element types (String[] args) are accepted as opaque values:
+	 * their length can be read, their elements cannot (checkArrayAccess).
+	 */
 	private void checkType(final Type type, final Site site) {
 		if (type instanceof FloatType || type instanceof DoubleType) {
 			error("U05", "float and double are not supported", site);
 		} else if (type instanceof final ArrayType arrayType) {
-			if (arrayType.numDimensions > 1) {
-				error("U07", "multidimensional arrays are not supported yet (" + type + ")", site);
+			if (arrayType.baseType instanceof FloatType || arrayType.baseType instanceof DoubleType) {
+				error("U05", "float and double are not supported (" + type + ")", site);
 			}
-		} else if (!ChcTypes.isScalar(type)) {
-			error("U01", "objects are not supported (type " + type + ")", site);
+		} else if (!ChcTypes.isScalar(type) && !ChcTypes.isUserClassType(type)) {
+			error("U01", "type " + type + " is not supported (only boolean, integral types, arrays and classes"
+					+ " of the analysed program)", site);
+		}
+	}
+
+	/**
+	 * An instance field p.f: not static (static fields are not supported yet, plan step 16), of an
+	 * encodable type (fields of other types are not part of the heap object, see HeapTypes).
+	 */
+	private void checkField(final SootField field, final Site site) {
+		if (field.isStatic()) {
+			error("U01", "static fields are not supported yet (" + field.getName() + ")", site);
+		} else if (!ChcTypes.isUserClass(field.getDeclaringClass())) {
+			error("U01", "fields of " + field.getDeclaringClass().getName() + " are not supported", site);
+		} else if (!ChcTypes.isEncodable(field.getType())) {
+			error("U01", "field " + field.getName() + " of unsupported type " + field.getType(), site);
 		}
 	}
 
 	/** One unit: the same cases as UnitToChcTranslator.translate, anything else is an error. */
 	private void checkUnit(final Site site, final Unit unit) {
 		if (unit instanceof final IdentityStmt identity) {
-			if (identity.getRightOp() instanceof ThisRef) {
-				error("U01", "'this' is not supported", site);
-			} else if (identity.getRightOp() instanceof ParameterRef) {
+			if (identity.getRightOp() instanceof ThisRef || identity.getRightOp() instanceof ParameterRef) {
 				checkType(identity.getLeftOp().getType(), site);
 			} else {
 				error("U11", "unsupported identity statement", site);
@@ -276,12 +301,21 @@ public class ChcSupportChecker {
 			if (right instanceof final NewArrayExpr newArray) {
 				checkType(newArray.getType(), site);
 				checkValue(newArray.getSize(), Position.PLAIN, site);
-			} else if (right instanceof NewMultiArrayExpr) {
-				error("U07", "multidimensional arrays are not supported yet", site);
+			} else if (right instanceof final NewMultiArrayExpr newMultiArray) {
+				checkType(newMultiArray.getBaseType(), site);
+
+				for (final Value size : newMultiArray.getSizes()) {
+					checkValue(size, Position.PLAIN, site);
+				}
 			} else if (right instanceof NewExpr) {
-				error("U01", "object allocation is not supported", site);
+				// "new C" is a CallStmt (NewRef) after CallStmtTransformer; a plain NewExpr is unexpected.
+				error("U11", "unexpected allocation " + right, site);
 			} else if (local.getType() instanceof ArrayType) {
-				if (!(right instanceof Local) && !(right instanceof NullConstant)) {
+				// An array value: a local, null, a row m[i], a field p.f, or a cast.
+				if (right instanceof Local || right instanceof NullConstant || right instanceof CastExpr
+						|| HeapAccess.asArrayRead(right).isPresent() || HeapAccess.asFieldRead(right).isPresent()) {
+					checkValue(right, Position.PLAIN, site);
+				} else {
 					error("U07", "array value obtained from " + right.getClass().getSimpleName(), site);
 				}
 			} else {
@@ -296,30 +330,47 @@ public class ChcSupportChecker {
 		} else if (left instanceof final ArrayRef arrayRef) {
 			checkArrayAccess(arrayRef.getBase(), arrayRef.getIndex(), Position.PLAIN, site);
 			checkValue(right, Position.PLAIN, site);
-		} else if (left instanceof StaticFieldRef || left instanceof InstanceFieldRef) {
-			error("U01", "fields are not supported", site);
+		} else if (left instanceof final InstanceFieldRef fieldRef) {
+			checkField(fieldRef.getField(), site);
+			checkValue(fieldRef.getBase(), Position.PLAIN, site);
+			checkValue(right, Position.PLAIN, site);
+		} else if (left instanceof StaticFieldRef) {
+			error("U01", "static fields are not supported yet", site);
 		} else {
 			error("U11", "unsupported assignment target " + left.getClass().getSimpleName(), site);
 		}
 	}
 
 	/**
-	 * A procedural call: only static methods with a body (they are encoded too, through their
-	 * summaries). "new" and constructor calls appear as ExternalRef / instance calls and are U01.
+	 * A procedural call: a method with a body (encoded too, through its summaries), static or an
+	 * instance method of a user class; java.lang.Object.<init>() (a no-op); or "new C" (NewRef)
+	 * of a concrete user class. Instance calls are resolved statically, so a call that an
+	 * override in a subclass could intercept is rejected (U13).
 	 */
 	private void checkCall(final Site site, final CallStmt call) {
 		final InvokeExpr invoke = call.getInvokeExpr();
 
+		if (invoke.getMethodRef() instanceof NewRef) {
+			checkNew(site, invoke);
+			return;
+		}
+
 		if (invoke.getMethodRef() instanceof ExternalRef) {
-			error("U01", "object allocation or ByteBack helper '" + invoke.getMethodRef().getName()
-					+ "' is not supported", site);
+			error("U11", "ByteBack helper '" + invoke.getMethodRef().getName() + "' is not supported", site);
 			return;
 		}
 
 		final SootMethod callee = invoke.getMethod();
 
-		if (!callee.isStatic()) {
-			error("U01", "call to the instance method " + callee.getSignature(), site);
+		if (UnitToChcTranslator.isObjectConstructor(callee)) {
+			return;
+		}
+
+		if (!callee.isStatic() && !ChcTypes.isUserClass(callee.getDeclaringClass())) {
+			error("U01", "call to the instance method " + callee.getSignature() + " of a library class", site);
+		} else if (!callee.isStatic() && overrideOf(callee) != null) {
+			error("U13", "call to " + callee.getSignature() + " may dispatch to the override in "
+					+ overrideOf(callee).getName() + " (virtual dispatch is not supported)", site);
 		} else if (!callee.hasActiveBody()) {
 			error("U04", "call to " + callee.getSignature() + ", which has no body"
 					+ missingClassHint(callee), site);
@@ -340,16 +391,61 @@ public class ChcSupportChecker {
 		}
 	}
 
-	/** An element access a[i]: a must be a local of a 1-D scalar array type, not in a specification. */
+	/**
+	 * "new C" (Vimp "call x, @thrown := (new @C)"): C must be a concrete user class (it gets a heap
+	 * kind, HeapClassKind).
+	 */
+	private void checkNew(final Site site, final InvokeExpr invoke) {
+		if (invoke.getArgCount() != 1 || !(invoke.getArg(0) instanceof final TypeConstant constant)
+				|| !ChcTypes.isUserClassType(constant.type)) {
+			error("U01", "allocation of " + (invoke.getArgCount() == 1 ? invoke.getArg(0) : "?")
+					+ " (only classes of the analysed program can be instantiated)", site);
+			return;
+		}
+
+		final SootClass sootClass = ((RefType) constant.type).getSootClass();
+
+		if (sootClass.isAbstract() || sootClass.isInterface()) {
+			error("U01", "allocation of the abstract class " + sootClass.getName(), site);
+		}
+	}
+
+	/**
+	 * A user subclass of the callee's class that overrides it, or null. Static methods, private
+	 * methods and constructors are never dispatched virtually.
+	 */
+	private static SootClass overrideOf(final SootMethod callee) {
+		if (callee.isStatic() || callee.isPrivate() || callee.isConstructor()) {
+			return null;
+		}
+
+		for (final SootClass candidate : List.copyOf(Scene.v().getClasses())) {
+			if (ChcTypes.isUserClass(candidate) && !candidate.equals(callee.getDeclaringClass())
+					&& HeapTypes.isSubclass(candidate, callee.getDeclaringClass())
+					&& candidate.declaresMethod(callee.getSubSignature())) {
+				return candidate;
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * An element access a[i]: a must be a local of an array type whose elements are encodable
+	 * (scalars, arrays, objects of user classes), and not in a specification: behaviors and contracts
+	 * do not receive the array contents (split model: per-local components; map model: the maps).
+	 */
 	private void checkArrayAccess(final Value base, final Value index, final Position position, final Site site) {
 		final Value unnested = Vimp.v().unnest(base);
 
 		if (position == Position.SPECIFICATION) {
-			error("U10", "array element access in a behavior or contract is not supported by the split array model",
+			error("U10", "array element access in a behavior or contract is not supported (specifications do not"
+					+ " receive the array contents)", site);
+		} else if (!(unnested instanceof Local) || !(unnested.getType() instanceof final ArrayType arrayType)
+				|| !ChcTypes.isEncodable(arrayType.getElementType())) {
+			error("U07", "element access on " + unnested.getType() + " (elements of type "
+					+ (unnested.getType() instanceof final ArrayType t ? t.getElementType() : "?") + " are not supported)",
 					site);
-		} else if (!(unnested instanceof Local) || !ChcTypes.isScalarArray(unnested.getType())) {
-			error("U07", "element access on " + unnested.getType() + " (only one-dimensional arrays of "
-					+ "boolean/integral types are supported)", site);
 		}
 
 		checkValue(index, position, site);
@@ -380,6 +476,21 @@ public class ChcSupportChecker {
 			return;
 		}
 
+		// p.f (store.read(heap, p, FieldPointer(f)) after HeapReadTransformer). Allowed in every
+		// position: specifications receive the heap, which holds the objects' fields.
+		final var fieldRead = HeapAccess.asFieldRead(value);
+
+		if (fieldRead.isPresent()) {
+			if (fieldRead.get().base() == null) {
+				error("U01", "static fields are not supported yet (" + fieldRead.get().field().getName() + ")", site);
+			} else {
+				checkField(fieldRead.get().field(), site);
+				checkValue(fieldRead.get().base(), position == Position.ASSERTED ? Position.PLAIN : position, site);
+			}
+
+			return;
+		}
+
 		if (value instanceof final ForallExpr forall) {
 			if (position != Position.ASSERTED) {
 				error("U08", "quantifiers are only supported as the outermost operator of an assert", site);
@@ -407,10 +518,12 @@ public class ChcSupportChecker {
 		} else if (value instanceof FloatConstant || value instanceof DoubleConstant
 				|| value instanceof CmplExpr || value instanceof CmpgExpr) {
 			error("U05", "float and double are not supported", site);
-		} else if (value instanceof InstanceFieldRef || value instanceof StaticFieldRef) {
-			error("U01", "fields are not supported", site);
-		} else if (value instanceof InstanceOfExpr || value instanceof NewExpr || value instanceof ThisRef) {
-			error("U01", "objects are not supported", site);
+		} else if (value instanceof InstanceOfExpr) {
+			error("U01", "instanceof is not supported", site);
+		} else if (value instanceof NewExpr) {
+			error("U11", "unexpected allocation " + value, site);
+		} else if (value instanceof ThisRef) {
+			// supported: the receiver of an instance method
 		} else if (value instanceof final Local local) {
 			if (!(local.getType() instanceof HeapType)) {
 				checkType(local.getType(), site);
@@ -422,8 +535,8 @@ public class ChcSupportChecker {
 		} else if (value instanceof final LengthExpr length) {
 			final Value base = Vimp.v().unnest(length.getOp());
 
-			if (!(base.getType() instanceof final ArrayType arrayType) || arrayType.numDimensions != 1) {
-				error("U07", "length of " + base.getType(), site);
+			if (!(HeapAccess.staticType(base) instanceof ArrayType)) {
+				error("U07", "length of " + HeapAccess.staticType(base), site);
 			}
 
 			checkValue(base, inner, site);

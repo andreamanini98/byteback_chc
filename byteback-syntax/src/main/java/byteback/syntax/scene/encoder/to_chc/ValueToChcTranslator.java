@@ -60,6 +60,7 @@ import soot.jimple.RemExpr;
 import soot.jimple.ShlExpr;
 import soot.jimple.ShrExpr;
 import soot.jimple.SubExpr;
+import soot.jimple.ThisRef;
 import soot.jimple.XorExpr;
 
 /**
@@ -68,8 +69,10 @@ import soot.jimple.XorExpr;
  * translated, so no access position (even inside an assertion) can lose its check.
  *
  * The translator is created for one evaluation context:
- * - a unit of a procedure: values of locals, parameters, heap, ... come from the source state;
- * - a contract: parameters/return value/heap are given explicitly (e.g. the arguments of a call);
+ * - a unit of a procedure: values of locals, receiver, parameters, heap, ... come from the source
+ *   state;
+ * - a contract: receiver/parameters/return value/heap are given explicitly (e.g. the arguments of
+ *   a call);
  * - a behavior body (inline mode): locals are the define-fun parameters; no helper variables can
  *   be introduced (there is no clause to quantify them), so array lengths are written inline.
  */
@@ -85,6 +88,8 @@ public class ValueToChcTranslator {
 
 	private final Map<Local, SmtTerm> bound;
 
+	private final SmtTerm receiver;
+
 	private final List<SmtTerm> parameters;
 
 	private final SmtTerm returnValue;
@@ -98,7 +103,7 @@ public class ValueToChcTranslator {
 	private final FreshVars fresh;
 
 	private ValueToChcTranslator(final ChcContext context, final IntSemantics ints, final StateLayout layout,
-			final State state, final Map<Local, SmtTerm> bound, final List<SmtTerm> parameters,
+			final State state, final Map<Local, SmtTerm> bound, final SmtTerm receiver, final List<SmtTerm> parameters,
 			final SmtTerm returnValue, final SmtTerm heap, final SmtTerm thrown, final boolean inline,
 			final FreshVars fresh) {
 		this.context = context;
@@ -106,6 +111,7 @@ public class ValueToChcTranslator {
 		this.layout = layout;
 		this.state = state;
 		this.bound = bound;
+		this.receiver = receiver;
 		this.parameters = parameters;
 		this.returnValue = returnValue;
 		this.heap = heap;
@@ -119,23 +125,32 @@ public class ValueToChcTranslator {
 			final State state, final FreshVars fresh) {
 		final var parameters = layout.parameters().stream().map(state::get).toList();
 		final SmtTerm returnValue = layout.hasReturnValue() ? state.get(layout.returnValue()) : null;
+		final SmtTerm receiver = layout.hasReceiver() ? state.get(layout.receiver()) : null;
 
-		return new ValueToChcTranslator(context, context.ints(), layout, state, Map.of(), parameters, returnValue,
-				state.get(layout.heap()), state.get(layout.thrown()), false, fresh);
+		return new ValueToChcTranslator(context, context.ints(), layout, state, Map.of(), receiver, parameters,
+				returnValue, state.get(layout.heap()), state.get(layout.thrown()), false, fresh);
 	}
 
-	/** A specification (contract) of a method, with explicit parameters, return value and heap. */
-	public static ValueToChcTranslator forContract(final ChcContext context, final List<SmtTerm> parameters,
-			final SmtTerm returnValue, final SmtTerm heap, final SmtTerm thrown, final FreshVars fresh) {
-		return new ValueToChcTranslator(context, context.specInts(), null, null, Map.of(), parameters, returnValue,
-				heap, thrown, false, fresh);
+	/**
+	 * A specification (contract) of a method, with explicit inputs, return value and heap. The
+	 * inputs are in summary order: the receiver first for an instance method (it is "@this" in the
+	 * contract), then the parameters.
+	 */
+	public static ValueToChcTranslator forContract(final ChcContext context, final SootMethod method,
+			final List<SmtTerm> inputs, final SmtTerm returnValue, final SmtTerm heap, final SmtTerm thrown,
+			final FreshVars fresh) {
+		final SmtTerm receiver = method.isStatic() ? null : inputs.get(0);
+		final List<SmtTerm> parameters = method.isStatic() ? inputs : inputs.subList(1, inputs.size());
+
+		return new ValueToChcTranslator(context, context.specInts(), null, null, Map.of(), receiver, parameters,
+				returnValue, heap, thrown, false, fresh);
 	}
 
 	/** The body of a behavior (define-fun): locals are bound to the function parameters. */
 	public static ValueToChcTranslator forBehavior(final ChcContext context, final Map<Local, SmtTerm> bound,
 			final SmtTerm heap) {
-		return new ValueToChcTranslator(context, context.specInts(), null, null, Map.copyOf(bound), null, null, heap,
-				null, true, new FreshVars());
+		return new ValueToChcTranslator(context, context.specInts(), null, null, Map.copyOf(bound), null, null, null,
+				heap, null, true, new FreshVars());
 	}
 
 	/** The same context, with some locals (e.g. quantifier bindings) bound to the given terms. */
@@ -143,8 +158,8 @@ public class ValueToChcTranslator {
 		final var all = new HashMap<>(bound);
 		all.putAll(extra);
 
-		return new ValueToChcTranslator(context, ints, layout, state, all, parameters, returnValue, heap, thrown,
-				inline, fresh);
+		return new ValueToChcTranslator(context, ints, layout, state, all, receiver, parameters, returnValue, heap,
+				thrown, inline, fresh);
 	}
 
 	// ---------------------------------------------------------------------------------------------
@@ -255,6 +270,19 @@ public class ValueToChcTranslator {
 			return context.arrays().length(lengthExpr.getOp(), this);
 		}
 
+		// --- object fields: delegated to the object model (milestone C) ------------------------
+		// After HeapReadTransformer a field read is store.read(heap, p, FieldPointer(f)), a CallExpr:
+		// it must be recognised before the generic CallExpr case.
+		final Optional<HeapAccess.FieldRead> fieldRead = HeapAccess.asFieldRead(value);
+
+		if (fieldRead.isPresent()) {
+			if (fieldRead.get().base() == null) {
+				throw new ChcTranslationException("Static fields are not supported: " + value);
+			}
+
+			return context.objects().readField(fieldRead.get().base(), fieldRead.get().field(), this);
+		}
+
 		// --- variables and references: values taken from the context --------------------------
 		if (value instanceof final Local local) {
 			return Translation.of(local(local));
@@ -278,6 +306,15 @@ public class ValueToChcTranslator {
 
 		if (value instanceof HeapRef) {
 			return Translation.of(heap());
+		}
+
+		// @this: the receiver of the instance method (in "assume @this != null" and in contracts).
+		if (value instanceof ThisRef) {
+			if (receiver == null) {
+				throw new ChcTranslationException("No receiver in this context: " + value);
+			}
+
+			return Translation.of(receiver);
 		}
 
 		// --- constants --------------------------------------------------------------------------
@@ -529,6 +566,7 @@ public class ValueToChcTranslator {
 	/**
 	 * (T) x: boolean <-> int conversions become ite / distinct; widening integral casts are the
 	 * identity; narrowing ones (e.g. (byte) i, (int) l) are exact wrap-arounds in every mode.
+	 * Reference casts check the dynamic type (obligation "cast", see ObjectModel.cast).
 	 */
 	private Translation cast(final CastExpr castExpr) {
 		final Type from = operandType(castExpr.getOp());
@@ -537,6 +575,10 @@ public class ValueToChcTranslator {
 
 		if (to instanceof BooleanType) {
 			return toBool(operand);
+		}
+
+		if (ChcTypes.isReference(to)) {
+			return context.objects().cast(operand, from, to, heap());
 		}
 
 		if (!ChcTypes.isIntegral(to)) {

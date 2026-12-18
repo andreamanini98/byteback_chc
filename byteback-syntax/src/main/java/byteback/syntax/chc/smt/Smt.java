@@ -282,6 +282,14 @@ public final class Smt {
 		return app("heap.read", SmtSort.OBJECT, heap, address);
 	}
 
+	/**
+	 * (heap.write h a o): the heap h with the object at the allocated address a replaced by o (h
+	 * itself if a is not allocated). Used for field writes; the cell keeps its kind.
+	 */
+	public static SmtTerm write(final SmtTerm heap, final SmtTerm address, final SmtTerm object) {
+		return app("heap.write", SmtSort.HEAP, heap, address, object);
+	}
+
 	/** (is-C t): true iff the ADT value t was built with constructor C. */
 	public static SmtTerm tester(final String constructor, final SmtTerm term) {
 		return app("is-" + constructor, SmtSort.BOOL, term);

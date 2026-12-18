@@ -1,14 +1,15 @@
 package byteback.syntax.chc;
 
-import byteback.syntax.chc.smt.Smt;
+import java.util.List;
+
 import byteback.syntax.chc.smt.SmtSort;
 import byteback.syntax.chc.smt.SmtTerm;
 
 /**
- * How one Java array type T[] (e.g. int[]) is stored on the heap: the SMT symbols that build,
- * recognise and inspect the heap cell of an array of that type. Only arrays are heap objects in
- * the current encoding; Java objects (not supported yet) would need their own kind with fields
- * instead of a length.
+ * How one Java array type T[] (e.g. int[], int[][], Point[]) is stored on the heap: the SMT symbols
+ * that build, recognise and inspect the heap cell of an array of that type. Objects of user classes
+ * have their own kind with one field per Java field ({@link HeapClassKind}); both implement
+ * {@link HeapKind}.
  *
  * <h2>Shape</h2>
  * Every heap cell holds a value of sort Object. A kind adds two layers to it:
@@ -35,8 +36,9 @@ import byteback.syntax.chc.smt.SmtTerm;
  * <li>{@code description}: the Java type (int[]); only printed as a comment in declare-heap.</li>
  * </ul>
  *
- * Names are chosen by ArrayTypes: int[] gets the reference names (O_IntArr, getIntArr, IntArr,
- * len); any other T[] gets O_Arr_T, getArr_T, Arr_T, len_Arr_T. All symbols live in one SMT
+ * Names are chosen by HeapTypes: int[] gets the reference names (O_IntArr, getIntArr, IntArr,
+ * len); any other T[] gets O_Arr_T, getArr_T, Arr_T, len_Arr_T (e.g. int[][] -> Arr_int_1, the
+ * suffix counting the dimensions of the element type). All symbols live in one SMT
  * namespace, so the length selector must differ per kind (hence len_Arr_T, not len).
  *
  * <h2>How the encoder uses a kind</h2>
@@ -44,7 +46,7 @@ import byteback.syntax.chc.smt.SmtTerm;
  * <ul>
  * <li>allocation ({@code new int[n]}): {@code (heap.alloc h (O_IntArr (IntArr n)))}, see
  * {@link #make};</li>
- * <li>null check: {@code (is-O_IntArr (heap.read h a))}, see {@link #test}. heap.read of the
+ * <li>null check: {@code (is-O_IntArr (heap.read h a))}, see {@link HeapKind#test}. heap.read of the
  * null address, or of an address that was never allocated, returns O_Empty, so the tester is
  * false exactly when a is null or dangling: it is the condition of the "null" goal and of the
  * assumptions made on the array parameters of entry methods;</li>
@@ -53,16 +55,17 @@ import byteback.syntax.chc.smt.SmtTerm;
  * where the tester holds. Inside clauses the encoder therefore does not use {@link #length} but
  * binds a fresh variable n with the guard
  * {@code (=> (is-O_IntArr (heap.read h a)) (= (heap.read h a) (O_IntArr (IntArr n))))},
- * built with {@link #test} and {@link #make}. {@link #length} is used only in define-fun
+ * built with {@link HeapKind#test} and {@link #make}. {@link #length} is used only in define-fun
  * bodies (behaviors), where no fresh variable can be introduced.</li>
  * </ul>
  */
 public record HeapArrayKind(String constructor, String getter, String adt, String lengthField,
-		String description) {
+		String description) implements HeapKind {
 
-	/** The sort of the kind's ADT, e.g. IntArr (the sort returned by the getter). */
-	public SmtSort adtSort() {
-		return SmtSort.named(adt);
+	/** The only field of an array kind: its length. */
+	@Override
+	public List<Field> fields() {
+		return List.of(new Field(lengthField, SmtSort.INT));
 	}
 
 	/**
@@ -71,16 +74,7 @@ public record HeapArrayKind(String constructor, String getter, String adt, Strin
 	 * right of the length guard to bind the length of an existing array to a fresh variable.
 	 */
 	public SmtTerm make(final SmtTerm length) {
-		return Smt.app(constructor, SmtSort.OBJECT, Smt.app(adt, adtSort(), length));
-	}
-
-	/**
-	 * {@code (is-O_IntArr object)}: true iff the cell value is an array of this kind, i.e. the
-	 * address read is neither null nor unallocated (both read as O_Empty) nor an array of
-	 * another kind. Used as the "null" safety condition before any array access.
-	 */
-	public SmtTerm test(final SmtTerm object) {
-		return Smt.tester(constructor, object);
+		return make(List.of(length));
 	}
 
 	/**
@@ -89,7 +83,7 @@ public record HeapArrayKind(String constructor, String getter, String adt, Strin
 	 * where the guard-with-fresh-variable form of SplitArrayModel cannot be used.
 	 */
 	public SmtTerm length(final SmtTerm object) {
-		return Smt.app(lengthField, SmtSort.INT, Smt.app(getter, adtSort(), object));
+		return select(fields().get(0), object);
 	}
 
 }

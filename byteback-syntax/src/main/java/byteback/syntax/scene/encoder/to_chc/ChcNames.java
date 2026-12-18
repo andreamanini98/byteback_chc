@@ -19,7 +19,10 @@ import soot.Type;
  * - system state variables start with '%' (heap, thrown flag, parameters, helper variables):
  *   '%' cannot occur in Java or Jimple local names, so they never clash with locals;
  * - locals keep their Vimp name, unless it clashes with a reserved word or a generated function
- *   (e.g. a local named "len"), in which case "!v" is appended.
+ *   (e.g. a local named "len"), in which case "!v" is appended;
+ * - heap kinds of user classes (HeapTypes) are named C_<class>, O_C_<class>, getC_<class> and
+ *   their fields <class>.<field>: the "C_" prefix is reserved and locals never contain '.', so
+ *   they cannot clash with locals either.
  */
 public final class ChcNames {
 
@@ -30,7 +33,7 @@ public final class ChcNames {
 			"select", "store", "forall", "exists", "let", "assert", "Int", "Bool", "Array", "Heap", "Addr", "Range",
 			"Object", "O_Empty", "div", "mod", "abs", "as", "const", "par", "_", "!", "=>");
 
-	private static final List<String> RESERVED_PREFIXES = List.of("len", "get", "O_", "is-", "java_", "heap.", "Arr");
+	private static final List<String> RESERVED_PREFIXES = List.of("len", "get", "O_", "is-", "java_", "heap.", "Arr", "C_");
 
 	private ChcNames() {
 	}
@@ -80,9 +83,17 @@ public final class ChcNames {
 		return builder.append('#').toString();
 	}
 
+	/**
+	 * The raw name of one copy of a method: the method name for its own translation (copy ""),
+	 * "Class.m#...#[3]" for the copy inlined at one call site (UnitToChcTranslator).
+	 */
+	public static String method(final SootMethod method, final String copy) {
+		return copy.isEmpty() ? method(method) : method(method) + "[" + copy + "]";
+	}
+
 	/** Predicate of the program point before Vimp unit number index: "|Class.m#...#@index|". */
-	public static String unitPredicate(final SootMethod method, final int index) {
-		return symbol(method(method) + "@" + index);
+	public static String unitPredicate(final SootMethod method, final String copy, final int index) {
+		return symbol(method(method, copy) + "@" + index);
 	}
 
 	/** Entry summary predicate of a procedure (states in which it is called). */

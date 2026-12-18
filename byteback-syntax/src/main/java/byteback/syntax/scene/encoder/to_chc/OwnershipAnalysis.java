@@ -1,6 +1,5 @@
 package byteback.syntax.scene.encoder.to_chc;
 
-import byteback.syntax.chc.ChcDiagnostics;
 import byteback.syntax.scene.type.declaration.member.method.body.Vimp;
 import byteback.syntax.scene.type.declaration.member.method.body.unit.CallStmt;
 import byteback.syntax.scene.type.declaration.member.method.body.value.ReturnRef;
@@ -11,33 +10,52 @@ import soot.SootMethod;
 import soot.Type;
 import soot.Unit;
 import soot.Value;
+import soot.jimple.ArrayRef;
 import soot.jimple.AssignStmt;
+import soot.jimple.FieldRef;
+import soot.jimple.NewMultiArrayExpr;
 import soot.toolkits.graph.BriefUnitGraph;
 import soot.toolkits.scalar.SimpleLiveLocals;
 
 /**
- * Decides whether the split array model is sound: every array must be reachable through a
- * single live local at any time. The analysis is syntactic and conservative on purpose:
- * answering "unsafe" for a safe program only rejects it (until the alias-safe map model exists),
- * answering "safe" for an aliasing program would be unsound.
+ * Decides whether the split array model is sound for the program: every array must be reachable
+ * through a single live local at any time, and must only contain scalars. The answer selects the
+ * array model (SceneToChcEncoder): split if safe, map otherwise (--chc-array-model auto), or an
+ * error U10 if the user forced the split model.
  *
- * Rejected (U10):
- * - an array passed to a call or returned (two methods would see the same array);
+ * The analysis is syntactic and conservative on purpose: answering "unsafe" for a safe program only
+ * costs performance (the map model is used), answering "safe" for an aliasing program would be
+ * unsound. Unsafe (the first reason found is reported in the output header):
+ * - an array of references (multidimensional arrays, arrays of objects) or a newmultiarray: the
+ *   rows are themselves arrays reachable from the outer array;
+ * - an array passed to a call, returned, or obtained from a call (two methods see it);
+ * - an array stored in or read from a field or an array element (it is reachable from the heap);
  * - "b = a" between array locals when a is still live afterwards (a move is fine);
  * - an entry method with two or more array parameters (the caller may pass the same array twice).
  */
 public class OwnershipAnalysis {
 
-	private final ChcDiagnostics diagnostics;
+	/** The verdict: whether the split model is sound, and why not. */
+	public record Result(boolean splitSafe, String reason) {
 
-	public OwnershipAnalysis(final ChcDiagnostics diagnostics) {
-		this.diagnostics = diagnostics;
+		static final Result SAFE = new Result(true, "no array can be aliased");
+
+		static Result unsafe(final String reason) {
+			return new Result(false, reason);
+		}
+
 	}
 
-	public void analyse(final Selection selection) {
+	public Result analyse(final Selection selection) {
 		for (final SootMethod method : selection.procedures()) {
-			analyse(method, selection.entries().contains(method));
+			final Result result = analyse(method, selection.entries().contains(method));
+
+			if (!result.splitSafe()) {
+				return result;
+			}
 		}
+
+		return Result.SAFE;
 	}
 
 	/**
@@ -45,25 +63,38 @@ public class OwnershipAnalysis {
 	 * "b = a" with a dead afterwards, which javac generates often and is harmless, from a real
 	 * copy that would create two references to the same array.
 	 */
-	private void analyse(final SootMethod method, final boolean isEntry) {
+	private Result analyse(final SootMethod method, final boolean isEntry) {
 		final Body body = method.getActiveBody();
+		final String name = method.getDeclaringClass().getShortName() + "." + method.getName();
 		final long arrayParameters = method.getParameterTypes().stream().filter((type) -> type instanceof ArrayType)
 				.count();
 
 		if (isEntry && arrayParameters > 1) {
-			diagnostics.error("U10", "entry method with " + arrayParameters + " array parameters: they may alias",
-					method, null, -1);
+			return Result.unsafe("entry method " + name + " has " + arrayParameters + " array parameters (they may alias)");
+		}
+
+		for (final Local local : body.getLocals()) {
+			if (local.getType() instanceof final ArrayType arrayType
+					&& ChcTypes.isReference(arrayType.getElementType())) {
+				return Result.unsafe("array of references " + arrayType + " in " + name);
+			}
 		}
 
 		final var liveLocals = new SimpleLiveLocals(new BriefUnitGraph(body));
-		int index = 0;
 
 		for (final Unit unit : body.getUnits()) {
 			if (unit instanceof final CallStmt call) {
+				final String callee = call.getInvokeExpr().getMethodRef().getName();
+
 				for (final Value argument : call.getInvokeExpr().getArgs()) {
 					if (isArray(argument)) {
-						diagnostics.error("U10", "array passed to " + call.getInvokeExpr().getMethodRef().getName()
-								+ " (aliasing across calls is not supported by the split model)", method, unit, index);
+						return Result.unsafe("array passed to " + callee + " in " + name);
+					}
+				}
+
+				for (final Value target : call.getTargets()) {
+					if (isArray(target)) {
+						return Result.unsafe("array returned by " + callee + " in " + name);
 					}
 				}
 			}
@@ -72,19 +103,30 @@ public class OwnershipAnalysis {
 				final Value left = assign.getLeftOp();
 				final Value right = Vimp.v().unnest(assign.getRightOp());
 
+				if (right instanceof NewMultiArrayExpr) {
+					return Result.unsafe("multidimensional array in " + name);
+				}
+
 				if (left instanceof ReturnRef && isArray(right)) {
-					diagnostics.error("U10", "array returned", method, unit, index);
+					return Result.unsafe("array returned by " + name);
+				}
+
+				if ((left instanceof FieldRef || left instanceof ArrayRef) && isArray(right)) {
+					return Result.unsafe("array stored in the heap in " + name);
+				}
+
+				if (left instanceof Local && isArray(left) && HeapAccess.asFieldRead(right).isPresent()) {
+					return Result.unsafe("array read from a field in " + name);
 				}
 
 				if (left instanceof Local && right instanceof final Local source && isArray(source)
 						&& liveLocals.getLiveLocalsAfter(unit).contains(source)) {
-					diagnostics.error("U10", "array copied while both references stay in use (aliasing)", method,
-							unit, index);
+					return Result.unsafe("array copied while both references stay in use in " + name);
 				}
 			}
-
-			index++;
 		}
+
+		return Result.SAFE;
 	}
 
 	private static boolean isArray(final Value value) {

@@ -118,18 +118,27 @@ public abstract class ExprFolder extends BodyTransformer {
 								&& localUses.getUsesOf(substitution).size() == 1
 								&& !VimpEffectEvaluator.v().hasSideEffects(substitutionValue))) {
 
-							nextSubstitutions.addAll(substitution.getUseBoxes());
+							// Notice the condition above specifies that the local
+							// has exactly one def and one use at the position at
+							// which nestedExpr is being inserted, hence the
+							// substitution obeys NestedExpr's contract.
+							final Value newValue = (substitutionValue instanceof JimpleLocal)
+									? substitutionValue
+									: Vimp.v().newAggregateExpr(substitution);
 
-							if (substitutionValue instanceof JimpleLocal) {
-								substitutionBox.setValue(substitutionValue);
-							} else {
-								// Notice the condition above specifies that the local
-								// has exactly one def and one use at the position at
-								// which nestedExpr is being inserted, hence the
-								// substitution obeys NestedExpr's contract.
-								substitutionBox.setValue(Vimp.v().newAggregateExpr(substitution));
+							// Some boxes only accept a plain local (e.g. the base of an
+							// ArrayRef, as in "row = m[1]; row[2] = 7" for int[][] m):
+							// folding is illegal there, so the helper local and its
+							// definition stay where they are. This is the ordinary shape
+							// of an unfoldable expression, which later passes already
+							// handle. Before this guard, setValue threw "Box
+							// JimpleLocalBox(..) cannot contain value ... AggregateExpr".
+							if (!substitutionBox.canContainValue(newValue)) {
+								continue;
 							}
 
+							nextSubstitutions.addAll(substitution.getUseBoxes());
+							substitutionBox.setValue(newValue);
 							units.remove(substitution);
 						}
 					}

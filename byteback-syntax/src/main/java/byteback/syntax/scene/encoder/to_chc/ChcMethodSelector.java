@@ -2,9 +2,11 @@ package byteback.syntax.scene.encoder.to_chc;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import byteback.syntax.chc.ChcDiagnostics;
@@ -61,16 +63,17 @@ public class ChcMethodSelector {
 	 * (they are specifications, not code to run). A missing entry method is an error (U11).
 	 */
 	public Selection select(final Scene scene) {
-		// 1. Entry methods: methods of the -c classes whose name is in --chc-entry (default "main"),
-		//    with a body, and not behaviors. The match is by name only, so every overload called
-		//    "main" is an entry.
+		// 1. Entry methods: static methods of the -c classes whose name is in --chc-entry (default
+		//    "main"), with a body, and not behaviors. The match is by name only, so every overload
+		//    called "main" is an entry. Instance methods are not entries (there would be no object
+		//    to call them on); they are encoded when reached through calls.
 		final var entries = new ArrayList<SootMethod>();
 
 		for (final String className : options.userClasses()) {
 			final SootClass sootClass = scene.getSootClass(className);
 
 			for (final SootMethod method : sootClass.getMethods()) {
-				if (options.entryMethods().contains(method.getName()) && method.hasActiveBody()
+				if (options.entryMethods().contains(method.getName()) && method.isStatic() && method.hasActiveBody()
 						&& !BehaviorTagMarker.v().hasTag(method)) {
 					entries.add(method);
 				}
@@ -90,6 +93,7 @@ public class ChcMethodSelector {
 		final var procedures = new LinkedHashSet<SootMethod>(entries);
 		final var behaviors = new LinkedHashSet<SootMethod>();
 		final var work = new ArrayDeque<SootMethod>(entries);
+		final var calls = new HashMap<SootMethod, Set<SootMethod>>();
 
 		while (!work.isEmpty()) {
 			final SootMethod method = work.pop();
@@ -97,8 +101,11 @@ public class ChcMethodSelector {
 			for (final Unit unit : method.getActiveBody().getUnits()) {
 				if (unit instanceof final CallStmt call && !(call.getInvokeExpr().getMethodRef() instanceof ExternalRef)) {
 					final SootMethod callee = call.getInvokeExpr().getMethod();
+					calls.computeIfAbsent(method, (key) -> new HashSet<>()).add(callee);
 
-					// A callee without body is reported by the support checker (U04).
+					// A callee without body is reported by the support checker (U04), except
+					// java.lang.Object.<init>(), a no-op (UnitToChcTranslator). Instance methods
+					// (constructors <init> included) are procedures like static ones.
 					if (callee.hasActiveBody() && !BehaviorTagMarker.v().hasTag(callee) && procedures.add(callee)) {
 						work.add(callee);
 					}
@@ -113,7 +120,38 @@ public class ChcMethodSelector {
 			PostconditionsTagAccessor.v().get(method).ifPresent((tag) -> collectBehaviors(tag.getUseBoxes(), behaviors));
 		}
 
-		return new Selection(entries, List.copyOf(procedures), sortByDependency(behaviors));
+		return new Selection(entries, List.copyOf(procedures), sortByDependency(behaviors),
+				recursive(procedures, calls));
+	}
+
+	/**
+	 * 4. The procedures that can reach themselves through calls (directly or through a cycle of
+	 * calls). They keep a single shared summary; every other procedure can be copied per call
+	 * site (MethodSummary), which always terminates because the remaining call graph is acyclic.
+	 */
+	private static Set<SootMethod> recursive(final Set<SootMethod> procedures,
+			final Map<SootMethod, Set<SootMethod>> calls) {
+		final var result = new HashSet<SootMethod>();
+
+		for (final SootMethod start : procedures) {
+			final var seen = new HashSet<SootMethod>();
+			final var work = new ArrayDeque<>(calls.getOrDefault(start, Set.of()));
+
+			while (!work.isEmpty()) {
+				final SootMethod next = work.pop();
+
+				if (next.equals(start)) {
+					result.add(start);
+					break;
+				}
+
+				if (seen.add(next)) {
+					work.addAll(calls.getOrDefault(next, Set.of()));
+				}
+			}
+		}
+
+		return result;
 	}
 
 	/**

@@ -18,10 +18,13 @@ import byteback.syntax.scene.type.declaration.member.method.body.unit.YieldStmt;
 import byteback.syntax.scene.type.declaration.member.method.body.value.ForallExpr;
 import byteback.syntax.scene.type.declaration.member.method.body.value.ReturnRef;
 import byteback.syntax.scene.type.declaration.member.method.body.value.ThrownRef;
+import byteback.syntax.scene.type.declaration.member.method.body.value.TypeConstant;
+import byteback.syntax.scene.type.declaration.member.method.reference.NewRef;
 import byteback.syntax.scene.type.declaration.member.method.body.value.UnitConstant;
 import byteback.syntax.chc.ChcDiagnostic;
 import soot.ArrayType;
 import soot.Local;
+import soot.RefType;
 import soot.NormalUnitPrinter;
 import soot.SootMethod;
 import soot.Unit;
@@ -31,8 +34,11 @@ import soot.jimple.AssignStmt;
 import soot.jimple.GotoStmt;
 import soot.jimple.IdentityStmt;
 import soot.jimple.IfStmt;
+import soot.jimple.InstanceFieldRef;
 import soot.jimple.NewArrayExpr;
+import soot.jimple.NewMultiArrayExpr;
 import soot.jimple.ParameterRef;
+import soot.jimple.ThisRef;
 
 /**
  * Translates one Vimp unit of a procedure into its rule group: one goal per safety check
@@ -40,7 +46,8 @@ import soot.jimple.ParameterRef;
  * a comment with the method, the unit index, the Vimp text and the source line.
  *
  * Unit k has the predicate P_k (StateLayout); a rule goes from P_k to the predicate of the unit
- * executed next (P_(k+1), a jump target, a callee's entry, or the method's exit).
+ * executed next (P_(k+1), a jump target, a callee's entry or first unit, the method's exit, or -
+ * in a copy inlined at a call site - the caller's unit after the call).
  */
 public class UnitToChcTranslator {
 
@@ -52,12 +59,25 @@ public class UnitToChcTranslator {
 
 	private final StateLayout layout;
 
+	/** The summary of the method being translated (null for an inlined copy). */
 	private final MethodSummary summary;
 
-	public UnitToChcTranslator(final ChcContext context, final StateLayout layout, final MethodSummary summary) {
+	/** For a copy of the method inlined at a call site: where to return to (null otherwise). */
+	private final InlineSite site;
+
+	/**
+	 * The call site an inlined copy returns to: the caller's layout and its call unit (the copy's
+	 * yield leads to the caller's predicate after that unit, see translateInlinedCall).
+	 */
+	public record InlineSite(StateLayout caller, Unit callUnit, CallStmt call) {
+	}
+
+	public UnitToChcTranslator(final ChcContext context, final StateLayout layout, final MethodSummary summary,
+			final InlineSite site) {
 		this.context = context;
 		this.layout = layout;
 		this.summary = summary;
+		this.site = site;
 	}
 
 	/**
@@ -71,22 +91,31 @@ public class UnitToChcTranslator {
 		final ValueToChcTranslator values = ValueToChcTranslator.forState(context, layout, source, fresh);
 
 		// x := @parameterK          P_k(s) => P_next(s[x := %pK])
+		// x := @this                P_k(s) => P_next(s[x := %this])
 		if (unit instanceof final IdentityStmt identity) {
-			if (!(identity.getRightOp() instanceof final ParameterRef parameter)
-					|| !(identity.getLeftOp() instanceof final Local local)) {
+			if (!(identity.getLeftOp() instanceof final Local local)) {
+				throw new ChcTranslationException("Unsupported identity statement " + unit);
+			}
+
+			final StateComponent input;
+
+			if (identity.getRightOp() instanceof final ParameterRef parameter) {
+				input = layout.parameter(parameter.getIndex());
+			} else if (identity.getRightOp() instanceof ThisRef) {
+				input = layout.receiver();
+			} else {
 				throw new ChcTranslationException("Unsupported identity statement " + unit);
 			}
 
 			final StateComponent target = layout.local(local);
-			final SmtTerm value = ValueToChcTranslator.coerce(source.get(layout.parameter(parameter.getIndex())),
-					target.sort());
+			final SmtTerm value = ValueToChcTranslator.coerce(source.get(input), target.sort());
 			emit(unit, source, Translation.of(null), List.of(next(unit, source.with(target, value))));
 			return;
 		}
 
 		// x = e, a[i] = e, x = newarray ...       see translateAssign
 		if (unit instanceof final AssignStmt assign) {
-			translateAssign(unit, assign, source, values);
+			translateAssign(unit, assign, source, values, fresh);
 			return;
 		}
 
@@ -137,20 +166,28 @@ public class UnitToChcTranslator {
 
 	/**
 	 * Assignments, by kind of target:
-	 *   a[i] = e        array model write (contents change, checks null/bounds)
-	 *   thrown = unit   (Vimp "@thrown = unit") %thr := false
-	 *   return = e      (Vimp "@return = e")    %ret := e
-	 *   x = newarray    array model allocation (heap changes)
-	 *   x = y (arrays)  array model copy (address and contents)
-	 *   x = e           x := e, with the checks of e as goals
+	 *   a[i] = e          array model write (contents change, checks null/bounds)
+	 *   p.f = e           object model write (heap.write, check null)
+	 *   thrown = unit     (Vimp "@thrown = unit") %thr := false
+	 *   return = e        (Vimp "@return = e")    %ret := e
+	 *   x = newarray      array model allocation (heap changes)
+	 *   x = newmultiarray MultiArrayAllocator (map model; every sub-array allocated)
+	 *   x = y (arrays)    array model copy (split: address and contents; map: address)
+	 *   x = e             x := e, with the checks of e as goals
 	 */
 	private void translateAssign(final Unit unit, final AssignStmt assign, final State source,
-			final ValueToChcTranslator values) {
+			final ValueToChcTranslator values, final FreshVars fresh) {
 		final Value left = assign.getLeftOp();
 		final Value right = assign.getRightOp();
 
 		if (left instanceof final ArrayRef arrayRef) {
 			final ArrayModel.Effect effect = context.arrays().write(arrayRef, right, source, values);
+			emit(unit, source, effect.translation(), List.of(next(unit, effect.target())));
+			return;
+		}
+
+		if (left instanceof final InstanceFieldRef fieldRef) {
+			final ArrayModel.Effect effect = context.objects().writeField(fieldRef, right, source, values);
 			emit(unit, source, effect.translation(), List.of(next(unit, effect.target())));
 			return;
 		}
@@ -177,9 +214,14 @@ public class UnitToChcTranslator {
 				return;
 			}
 
+			if (Vimp.v().unnest(right) instanceof final NewMultiArrayExpr newMultiArray) {
+				translateMultiArray(unit, local, newMultiArray, source, values, fresh);
+				return;
+			}
+
 			if (local.getType() instanceof ArrayType) {
-				final State target = context.arrays().copy(local, right, source, values);
-				emit(unit, source, Translation.of(null), List.of(next(unit, target)));
+				final ArrayModel.Effect effect = context.arrays().copy(local, right, source, values);
+				emit(unit, source, effect.translation(), List.of(next(unit, effect.target())));
 				return;
 			}
 
@@ -227,15 +269,15 @@ public class UnitToChcTranslator {
 	/**
 	 * yield: the postconditions are checked, then the method exits:
 	 *   goal  P_k(s), not post_i(s) => false                     (one per postcondition)
-	 *   rule  P_k(s), post(s) => exit_m(%p, %h_in, [%ret,] %thr, %h)
+	 *   rule  P_k(s), post(s) => exit_m([%this,] %p, G_in, [%ret,] %thr, G)
 	 * The postconditions are evaluated with the parameters' values at entry (%p), as in Java a
 	 * contract refers to the arguments, not to the (possibly reassigned) parameter locals.
 	 */
 	private void translateYield(final Unit unit, final State source, final FreshVars fresh) {
-		final List<SmtTerm> parameters = layout.parameters().stream().map(source::get).toList();
+		final List<SmtTerm> parameters = layout.inputs().stream().map(source::get).toList();
 		final SmtTerm returnValue = layout.hasReturnValue() ? source.get(layout.returnValue()) : null;
-		final ValueToChcTranslator contract = ValueToChcTranslator.forContract(context, parameters, returnValue,
-				source.get(layout.heap()), source.get(layout.thrown()), fresh);
+		final ValueToChcTranslator contract = ValueToChcTranslator.forContract(context, layout.method(), parameters,
+				returnValue, source.get(layout.heap()), source.get(layout.thrown()), fresh);
 		final Translation postconditions = ContractTranslator.asObligations(
 				ContractTranslator.postconditions(layout.method()), contract, "postcondition");
 
@@ -249,37 +291,107 @@ public class UnitToChcTranslator {
 		exitArguments.add(source.get(layout.thrown()));
 		layout.global().components().forEach((component) -> exitArguments.add(source.get(component)));
 
-		emit(unit, source, postconditions, List.of(new Branch(List.of(), summary.exit().apply(exitArguments))));
+		final SmtTerm head = site == null ? summary.exit().apply(exitArguments) : returnToCaller(source, returnValue);
+		emit(unit, source, postconditions, List.of(new Branch(List.of(), head)));
 	}
 
 	/**
-	 * call [x,] @thrown := m(a_1 .. a_n), through the summaries of m:
+	 * The head of the yield rule of an inlined copy: the caller's predicate after the call, with
+	 * the caller's state rebuilt from the frame, the globals as the callee left them, the call
+	 * target x := %ret and the caller's %thr := the callee's %thr.
+	 */
+	private SmtTerm returnToCaller(final State source, final SmtTerm returnValue) {
+		final StateLayout caller = site.caller();
+		final var values = new HashMap<StateComponent, SmtTerm>();
+
+		for (final StateComponent component : caller.components()) {
+			values.put(component, layout.global().components().contains(component) ? source.get(component)
+					: source.get(layout.frameOf(component)));
+		}
+
+		values.put(caller.thrown(), source.get(layout.thrown()));
+
+		for (final Value target : site.call().getTargets()) {
+			if (target instanceof final Local local) {
+				final StateComponent component = caller.local(local);
+				values.put(component, ValueToChcTranslator.coerce(returnValue, component.sort()));
+			}
+		}
+
+		final Unit next = caller.method().getActiveBody().getUnits().getSuccOf(site.callUnit());
+
+		return caller.state(values).applyTo(caller.predicateOf(next));
+	}
+
+	/**
+	 * call [x,] @thrown := m(a_1 .. a_n). Special cases first: "new C" (translateNew) and
+	 * java.lang.Object.<init>() (no effect). Otherwise the arguments (the receiver first for an
+	 * instance method) are evaluated, then come the checks of the call: "null receiver of m" for an
+	 * instance method, and m's preconditions. A non-recursive m is then inlined
+	 * (translateInlinedCall); a recursive m (or any m with --no-chc-inline) goes through its
+	 * summaries:
 	 *   goal  P_k(s), checks of the arguments, not pre_i(a)            => false   (per precondition)
 	 *   rule  P_k(s), ..., pre(a)                                       => entry_m(a, G)
 	 *   rule  P_k(s), ..., pre(a), exit_m(a, G, r, th, G')              => P_(k+1)(s[x := r, thr := th, G := G'])
 	 */
 	private void translateCall(final Unit unit, final CallStmt call, final State source,
 			final ValueToChcTranslator values, final FreshVars fresh) {
+		// call x, @thrown := (new @C): allocation of an object (milestone C), not a method call.
+		if (call.getInvokeExpr().getMethodRef() instanceof NewRef) {
+			translateNew(unit, call, source);
+			return;
+		}
+
 		final SootMethod callee = call.getInvokeExpr().getMethod();
-		final MethodSummary calleeSummary = context.summary(callee);
+
+		// java.lang.Object.<init>() (the super() call ending every constructor chain) does nothing.
+		if (isObjectConstructor(callee)) {
+			emit(unit, source, Translation.of(null), List.of(next(unit, source.with(layout.thrown(), Smt.FALSE))));
+			return;
+		}
+
+		// The inputs of the callee: the receiver first (instance methods), then the parameters.
+		final var inputSorts = new ArrayList<SmtSort>();
+
+		if (!callee.isStatic()) {
+			inputSorts.add(SmtSort.ADDR);
+		}
+
+		callee.getParameterTypes().forEach((type) -> inputSorts.add(ChcTypes.sortOf(type)));
+
 		final var parts = new ArrayList<Translation>();
 		final var arguments = new ArrayList<SmtTerm>();
 
 		for (int i = 0; i < call.getInvokeExpr().getArgCount(); i++) {
 			final Translation argument = values.coerce(values.translate(call.getInvokeExpr().getArg(i)),
-					calleeSummary.parameterSorts().get(i));
+					inputSorts.get(i));
 			parts.add(argument);
 			arguments.add(argument.term());
 		}
 
+		// Instance call: after evaluating the receiver and the arguments, the JVM checks that the
+		// receiver is not null (NullPointerException): obligation "null receiver of m". The call is
+		// resolved statically (the support checker rejects calls that an override could intercept).
+		if (!callee.isStatic()) {
+			parts.add(Translation.of(null).withObligation(
+					context.objects().nonNull(callee.getDeclaringClass(), arguments.get(0), source.get(layout.heap())),
+					"null receiver of " + callee.getName()));
+		}
+
 		// The callee's preconditions, evaluated on the actual arguments and the current heap, are
 		// obligations of the call: each becomes a "precondition of m" goal.
-		final ValueToChcTranslator contract = ValueToChcTranslator.forContract(context, arguments, null,
+		final ValueToChcTranslator contract = ValueToChcTranslator.forContract(context, callee, arguments, null,
 				source.get(layout.heap()), null, fresh);
 		parts.add(ContractTranslator.asObligations(ContractTranslator.preconditions(callee), contract,
 				"precondition of " + callee.getName()));
 		final Translation all = Translation.combine(null, parts);
 
+		if (context.inlines(callee)) {
+			translateInlinedCall(unit, call, callee, source, all, arguments, fresh);
+			return;
+		}
+
+		final MethodSummary calleeSummary = context.shared(callee);
 		final List<SmtTerm> globals = layout.global().components().stream().map(source::get).toList();
 		final var entryArguments = new ArrayList<SmtTerm>(arguments);
 		entryArguments.addAll(globals);
@@ -322,6 +434,110 @@ public class UnitToChcTranslator {
 				new Branch(List.of(), calleeSummary.entry().apply(entryArguments)),
 				new Branch(List.of(calleeSummary.exit().apply(exitArguments)),
 						layout.predicateOf(successor(unit)).apply(stateArguments(target)))));
+	}
+
+	/**
+	 * call [x,] @thrown := m(a_1 .. a_n) with m not recursive: m is inlined. A copy of m is
+	 * translated for this call site (copy id c, predicates "m[c]@k"), whose state is m's own
+	 * state followed by the frame: the caller's non-global components (StateLayout). Then
+	 *   goal  P_k(s), checks of the arguments, not pre_i(a)          => false   (as for summaries)
+	 *   rule  P_k(s), ..., pre(a)  => m[c]@0(G, G_in := G, thr := false, inputs := a,
+	 *                                        locals := fresh, frame := s)
+	 *   (m's units, with the frame carried unchanged)
+	 *   rule  m[c]@yield(t), post(t) => P_(k+1)(frame of t, G := G of t, x := %ret of t,
+	 *                                          thr := %thr of t)
+	 * Unlike a summary (P_k(s), exit_m(..) => P_(k+1)(..)), every clause is linear: the solver
+	 * never has to find one input/output relation of m, valid for every caller, and expressing
+	 * which heap cells m leaves unchanged (a frame property that quantifier-free interpolants
+	 * cannot state). Measured on chc-tests: three constructor calls in a row went from a timeout
+	 * to well under a second. Recursive methods cannot be unfolded and keep their summaries.
+	 */
+	private void translateInlinedCall(final Unit unit, final CallStmt call, final SootMethod callee,
+			final State source, final Translation checks, final List<SmtTerm> arguments, final FreshVars fresh) {
+		final var calleeLayout = new StateLayout(callee, context.newCopy(callee), layout, context.global(),
+				context.arrays(), context.system());
+		final var values = new HashMap<StateComponent, SmtTerm>();
+		int input = 0;
+
+		for (final StateComponent component : calleeLayout.components()) {
+			final SmtTerm value = switch (component.kind()) {
+				case HEAP, GLOBAL -> source.get(component);
+				case GLOBAL_IN -> source.get((StateComponent) component.key());
+				case THROWN -> Smt.FALSE;
+				case RECEIVER, PARAMETER -> arguments.get(input++);
+				case FRAME -> source.get((StateComponent) component.key());
+				case RETURN, LOCAL, LOCAL_CONTENTS -> fresh.var("u", component.sort());
+			};
+			values.put(component, value);
+		}
+
+		final Unit first = callee.getActiveBody().getUnits().getFirst();
+		final SmtTerm head = calleeLayout.state(values).applyTo(calleeLayout.predicateOf(first));
+		emit(unit, source, checks, List.of(new Branch(List.of(), head)));
+
+		new MethodToChcTranslator(context).translateInlined(calleeLayout, new InlineSite(layout, unit, call));
+	}
+
+	/**
+	 * call x, @thrown := (new @C)    P_k(s) => P_next(s[h := h', x := a, thr := false])
+	 * with (h', a) the result of heap.alloc of a C object with default field values (ObjectModel).
+	 */
+	private void translateNew(final Unit unit, final CallStmt call, final State source) {
+		Local target = null;
+
+		for (final Value value : call.getTargets()) {
+			if (value instanceof final Local local) {
+				target = local;
+			}
+		}
+
+		if (target == null || !(call.getInvokeExpr().getArg(0) instanceof final TypeConstant constant)
+				|| !(constant.type instanceof final RefType refType)) {
+			throw new ChcTranslationException("Unsupported allocation " + unit);
+		}
+
+		final State result = context.objects().allocate(target, refType.getSootClass(), source, layout);
+		emit(unit, source, Translation.of(null), List.of(next(unit, result)));
+	}
+
+	/** True for java.lang.Object.<init>(), which has no effect. */
+	static boolean isObjectConstructor(final SootMethod method) {
+		return method.getName().equals("<init>") && method.getDeclaringClass().getName().equals("java.lang.Object");
+	}
+
+	/**
+	 * x = newmultiarray (T)[d1]..[dj]: the sizes are evaluated and checked ("negsize" for each,
+	 * in order), then MultiArrayAllocator allocates every sub-array, either in the clause of this
+	 * unit (constant sizes) or with an allocation loop of extra predicates (symbolic sizes).
+	 */
+	private void translateMultiArray(final Unit unit, final Local local, final NewMultiArrayExpr expression,
+			final State source, final ValueToChcTranslator values, final FreshVars fresh) {
+		if (!(context.arrays() instanceof final MapArrayModel map)) {
+			throw new ChcTranslationException("Multidimensional arrays need the map array model: " + unit);
+		}
+
+		final var sizes = new ArrayList<Translation>();
+
+		for (final Value size : expression.getSizes()) {
+			final Translation translation = values.toInt(values.translate(size));
+			sizes.add(translation.withObligation(Smt.ge(translation.term(), Smt.ZERO), "negsize"));
+		}
+
+		final Translation checks = Translation.combine(null, sizes);
+		final List<SmtTerm> sizeTerms = sizes.stream().map(Translation::term).toList();
+		final var allocator = new MultiArrayAllocator(context, layout, map, layout.indexOf(unit), comment(unit));
+		final MultiArrayAllocator.Start start = allocator.allocate(local, (ArrayType) expression.getBaseType(),
+				sizeTerms, source, successor(unit), fresh);
+
+		emit(unit, source, new Translation(null, concat(checks.guards(), start.guards()), checks.obligations()),
+				List.of(new Branch(List.of(), start.head())));
+	}
+
+	private static List<SmtTerm> concat(final List<SmtTerm> a, final List<SmtTerm> b) {
+		final var result = new ArrayList<SmtTerm>(a);
+		result.addAll(b);
+
+		return result;
 	}
 
 	/** The values of all components of a state, in predicate argument order. */
@@ -405,8 +621,7 @@ public class UnitToChcTranslator {
 			target = "   (-> #" + layout.indexOf(gotoStmt.getTarget()) + ")";
 		}
 
-		return layout.method().getDeclaringClass().getShortName() + "." + layout.method().getName() + " #"
-				+ layout.indexOf(unit) + ": " + text(unit) + target + line;
+		return MethodToChcTranslator.name(layout) + " #" + layout.indexOf(unit) + ": " + text(unit) + target + line;
 	}
 
 	/** The Vimp text of a unit (Vimp statements only render through a UnitPrinter). */

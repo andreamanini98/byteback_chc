@@ -20,14 +20,19 @@ import soot.VoidType;
 /**
  * The complete state of one method and its per-unit predicates.
  *
- * Component order: globals, globals at entry, thrown flag, return value (if any), parameters
- * (values at entry), locals sorted by name, array contents (split model). Every predicate of the
+ * Component order: globals, globals at entry, thrown flag, return value (if any), receiver "%this"
+ * (instance methods), parameters (values at entry), locals sorted by name, array contents (split
+ * model), and, for a copy inlined at a call site, the frame: the caller's non-global components
+ * "%F_<name>" (see UnitToChcTranslator.translateInlinedCall). Every predicate of the
  * method has the same signature, so translating a statement is "replace some components" (all
  * locals in every predicate; restricting to live locals is a later optimisation).
  */
 public class StateLayout {
 
 	private final SootMethod method;
+
+	/** Which copy of the method this layout belongs to ("" = shared, see MethodSummary). */
+	private final String copy;
 
 	private final GlobalLayout global;
 
@@ -39,6 +44,9 @@ public class StateLayout {
 
 	private final Map<Local, StateComponent> contentsComponents = new HashMap<>();
 
+	/** Inlined copies: the caller's component -> the frame component carrying it. */
+	private final Map<StateComponent, StateComponent> frame = new HashMap<>();
+
 	private final Map<Unit, Integer> unitIndex = new HashMap<>();
 
 	private final List<ChcPredicate> unitPredicates = new ArrayList<>();
@@ -47,13 +55,26 @@ public class StateLayout {
 
 	private final StateComponent returnValue;
 
+	private final StateComponent receiver;
+
 	/**
 	 * Builds the component list of the method and declares one predicate per Vimp unit in the
 	 * system (predicate k = "the program point just before unit k is executed").
 	 */
 	public StateLayout(final SootMethod method, final GlobalLayout global, final ArrayModel arrays,
 			final ChcSystem system) {
+		this(method, "", null, global, arrays, system);
+	}
+
+	/**
+	 * The layout of a copy of the method inlined at a call site of the caller (copy id, e.g. "2"):
+	 * the method's own components followed by the frame, one component per non-global component of
+	 * the caller (whose own frame is thereby nested for inlining at several levels).
+	 */
+	public StateLayout(final SootMethod method, final String copy, final StateLayout caller,
+			final GlobalLayout global, final ArrayModel arrays, final ChcSystem system) {
 		this.method = method;
+		this.copy = copy;
 		this.global = global;
 		components.addAll(global.components());
 		components.addAll(global.inComponents());
@@ -67,6 +88,15 @@ public class StateLayout {
 			components.add(returnValue);
 		} else {
 			returnValue = null;
+		}
+
+		// The receiver of an instance method: an input like the parameters (first argument of the
+		// summaries, as in the Vimp call "m r0 a b"), never reassigned.
+		if (!method.isStatic()) {
+			receiver = new StateComponent(ChcNames.system("this"), SmtSort.ADDR, StateComponent.Kind.RECEIVER, null);
+			components.add(receiver);
+		} else {
+			receiver = null;
 		}
 
 		for (int i = 0; i < method.getParameterCount(); i++) {
@@ -113,18 +143,37 @@ public class StateLayout {
 
 		components.addAll(contents);
 
+		if (caller != null) {
+			for (final StateComponent component : caller.components()) {
+				if (global.components().contains(component)) {
+					continue; // the globals are shared: the callee updates them
+				}
+
+				final String raw = component.name().replace("|", "").replace("%", "");
+				final var frameComponent = new StateComponent(ChcNames.system("F_" + raw), component.sort(),
+						StateComponent.Kind.FRAME, component);
+				components.add(frameComponent);
+				frame.put(component, frameComponent);
+			}
+		}
+
 		final List<SmtSort> sorts = components.stream().map(StateComponent::sort).toList();
 		int k = 0;
 
 		for (final Unit unit : method.getActiveBody().getUnits()) {
 			unitIndex.put(unit, k);
-			unitPredicates.add(system.addPredicate(new ChcPredicate(ChcNames.unitPredicate(method, k), sorts)));
+			unitPredicates.add(system.addPredicate(new ChcPredicate(ChcNames.unitPredicate(method, copy, k), sorts)));
 			k++;
 		}
 	}
 
 	public SootMethod method() {
 		return method;
+	}
+
+	/** The copy id of the method ("" for the shared copy). */
+	public String copy() {
+		return copy;
 	}
 
 	public GlobalLayout global() {
@@ -143,6 +192,31 @@ public class StateLayout {
 		}
 
 		return new State(List.copyOf(components), values);
+	}
+
+	/**
+	 * A state with explicit values for every component (e.g. the callee's first state built from
+	 * the caller's terms in an inlined call). Every component must have a value.
+	 */
+	public State state(final Map<StateComponent, SmtTerm> values) {
+		for (final StateComponent component : components) {
+			if (!values.containsKey(component)) {
+				throw new ChcTranslationException("No value for component " + component.name());
+			}
+		}
+
+		return new State(List.copyOf(components), new HashMap<>(values));
+	}
+
+	/** The frame component carrying a caller's component (inlined copies only). */
+	public StateComponent frameOf(final StateComponent callerComponent) {
+		final StateComponent component = frame.get(callerComponent);
+
+		if (component == null) {
+			throw new ChcTranslationException("No frame component for " + callerComponent.name());
+		}
+
+		return component;
 	}
 
 	/** The predicate of the program point before the given unit. */
@@ -185,6 +259,35 @@ public class StateLayout {
 
 	public List<StateComponent> parameters() {
 		return parameters;
+	}
+
+	/** The receiver "%this" of an instance method; fails for static methods. */
+	public StateComponent receiver() {
+		if (receiver == null) {
+			throw new ChcTranslationException("Static method " + method.getSignature() + " has no receiver");
+		}
+
+		return receiver;
+	}
+
+	public boolean hasReceiver() {
+		return receiver != null;
+	}
+
+	/**
+	 * The inputs of the method in summary order: the receiver (instance methods), then the
+	 * parameters. These are the first arguments of entry_m and exit_m.
+	 */
+	public List<StateComponent> inputs() {
+		final var inputs = new ArrayList<StateComponent>();
+
+		if (receiver != null) {
+			inputs.add(receiver);
+		}
+
+		inputs.addAll(parameters);
+
+		return inputs;
 	}
 
 	public StateComponent thrown() {
